@@ -1,0 +1,160 @@
+{
+  "name": "billing-app",
+  "private": true,
+  "version": "3.0.38",
+  "productName": "Billing App",
+  "appId": "com.billingapp.app",
+  "type": "module",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "concurrently -k \"cross-env BROWSER=none npm run dev:vite\" \"npm run dev:electron\"",
+    "dev:vite": "vite",
+    "dev:electron": "wait-on tcp:5173 && tsc -p tsconfig.electron.json && electron .",
+    "build:base": "cross-env CSC_IDENTITY_AUTO_DISCOVERY=false tsc -p tsconfig.electron.json && tsc -b && vite build",
+    "build": "npm run build:base && cross-env NODE_OPTIONS=\"--max-old-space-size=16384\" electron-builder --dir",
+    "build:win": "npm run build:base && cross-env NODE_OPTIONS=\"--max-old-space-size=16384\" electron-builder --win",
+    "build:portable": "npm run build:base && cross-env NODE_OPTIONS=\"--max-old-space-size=16384\" electron-builder --win portable",
+    "build:zip": "npm run build:base && cross-env NODE_OPTIONS=\"--max-old-space-size=16384\" electron-builder --win zip",
+    "dist": "npm run build:base && cross-env NODE_OPTIONS=\"--max-old-space-size=16384\" electron-builder",
+    "build:mobile": "npm run build:base && cap sync",
+    "lint": "eslint .",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "bonjour-service": "^1.4.4",
+    "clsx": "^2.1.1",
+    "cors": "^2.8.6",
+    "date-fns": "^3.6.0",
+    "dexie": "^4.2.1",
+    "dexie-react-hooks": "^4.2.0",
+    "electron-updater": "^6.8.9",
+    "exceljs": "^4.4.0",
+    "express": "^5.2.1",
+    "framer-motion": "^12.23.26",
+    "google-auth-library": "^11.0.2",
+    "html2canvas": "^1.4.1",
+    "i18next": "^25.7.3",
+    "i18next-browser-languagedetector": "^8.2.0",
+    "jsbarcode": "^3.12.3",
+    "jspdf": "^4.2.0",
+    "jspdf-autotable": "^5.0.2",
+    "lucide-react": "^0.561.0",
+    "node-forge": "^1.3.3",
+    "node-machine-id": "^1.1.12",
+    "node-thermal-printer": "^4.5.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-i18next": "^16.5.0",
+    "react-router-dom": "^7.10.1",
+    "react-virtuoso": "^4.18.10",
+    "recharts": "^3.5.1",
+    "tailwind-merge": "^3.4.0",
+    "uuid": "^13.0.0",
+    "xlsx": "^0.18.5",
+    "zatca-xml-js": "^0.1.9"
+  },
+  "devDependencies": {
+    "@capacitor-mlkit/barcode-scanning": "^8.1.1",
+    "@capacitor/android": "^8.5.1",
+    "@capacitor/camera": "^8.2.4",
+    "@capacitor/cli": "^8.5.0",
+    "@capacitor/core": "^8.5.1",
+    "@capacitor/filesystem": "^8.1.3",
+    "@capacitor/ios": "^8.5.1",
+    "@capacitor/share": "^8.0.1",
+    "@eslint/js": "^9.39.1",
+    "@mhaberler/capacitor-zeroconf-nsd": "^5.0.5",
+    "@tailwindcss/vite": "^4.1.18",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.10.1",
+    "@types/node-forge": "^1.3.14",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.2.5",
+    "@types/react-dom": "^19.2.3",
+    "@types/uuid": "^10.0.0",
+    "@vitejs/plugin-react": "^5.1.1",
+    "autoprefixer": "^10.4.22",
+    "concurrently": "^9.2.1",
+    "cross-env": "^10.1.0",
+    "electron": "^39.2.7",
+    "electron-builder": "^26.0.12",
+    "eslint": "^9.39.1",
+    "eslint-plugin-react-hooks": "^7.0.1",
+    "eslint-plugin-react-refresh": "^0.4.24",
+    "fake-indexeddb": "^6.2.5",
+    "globals": "^16.5.0",
+    "leveldown": "^6.1.1",
+    "levelup": "^5.1.1",
+    "png-to-ico": "^3.0.1",
+    "postcss": "^8.5.6",
+    "tailwindcss": "^4.1.18",
+    "terser": "^5.50.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.46.4",
+    "vite": "^7.2.4",
+    "vitest": "^3.2.7",
+    "wait-on": "^9.0.3"
+  },
+  "build": {
+    "appId": "com.billingapp.app",
+    "productName": "Billing App",
+    "directories": {
+      "output": "release"
+    },
+    "forceCodeSigning": false,
+    "files": [
+      "dist/**/*",
+      "!dist/**/*.zip",
+      "!dist/**/*.map",
+      "dist-electron/**/*",
+      "!dist-electron/**/*.test.*",
+      "package.json",
+      "node_modules/**/*",
+      "!node_modules/@capacitor/android/**/*",
+      "!node_modules/@capacitor/ios/**/*",
+      "!node_modules/**/*.map",
+      "!node_modules/**/*.{md,markdown}",
+      "!node_modules/**/*.d.ts",
+      "!**/*.pem",
+      "!secrets/**/*",
+      "!_archive/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "electron/bin",
+        "to": "bin",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.png",
+      "verifyUpdateCodeSignature": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": true,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "Billing-App-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Billing-App-Portable-${version}.${ext}"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "infanrahman",
+        "repo": "RestoAI"
+      }
+    ]
+  }
+}

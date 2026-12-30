@@ -1,0 +1,57 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Build artifacts
+dist-electron
+electron/dist
+dist
+release
+/build/*
+!/build/icon.png
+android/build/
+android/app/build/
+android/.gradle/
+.cache
+build-cache
+scratch
+.freebuff
+*.tsbuildinfo
+android/local.properties
+*.zip
+*.exe
+*.apk
+*.log
+node_modules
+.env
+.env.*
+!.env.example
+
+# Secrets (private signing keys) - never commit
+secrets/
+*private_key*.pem
+
+# Archived root clutter
+_archive/
+

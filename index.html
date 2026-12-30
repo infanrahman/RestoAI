@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>billing-app</title>
+    <!-- Old Android WebView (Android 8 / Chrome 69) has no globalThis.
+         This must run before any app script. Keep it ES5. -->
+    <script>
+      (function () {
+        var g = typeof window !== 'undefined' ? window : self;
+        if (typeof g.globalThis === 'undefined') {
+          try {
+            Object.defineProperty(g, 'globalThis', { value: g, writable: true, configurable: true });
+          } catch (e) {
+            g.globalThis = g;
+          }
+        }
+        if (typeof g.queueMicrotask !== 'function') {
+          var resolved = Promise.resolve();
+          g.queueMicrotask = function (cb) {
+            resolved.then(cb).catch(function (e) {
+              setTimeout(function () { throw e; }, 0);
+            });
+          };
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
