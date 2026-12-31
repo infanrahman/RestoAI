@@ -24,21 +24,53 @@ export interface BusinessDetails {
  secondaryTitle?: string;
 }
 
-// --- Branding options (logo size + font) from Settings > Invoice & Print ---
+// --- Branding options (logo size, text sizes, font, colors & custom texts) from Settings > Invoice & Print ---
 export const INVOICE_FONT_STACKS: Record<string, string> = {
  arial: "Arial, 'Helvetica Neue', Helvetica, sans-serif",
  tahoma: "Tahoma, Arial, sans-serif",
  verdana: "Verdana, Geneva, sans-serif",
+ segoe: "'Segoe UI', Roboto, Arial, sans-serif",
+ cairo: "'Cairo', 'Tahoma', 'Segoe UI', Arial, sans-serif",
+ georgia: "Georgia, 'Times New Roman', serif",
  times: "'Times New Roman', Times, serif",
  courier: "'Courier New', Courier, monospace",
+ consolas: "Consolas, 'Courier New', monospace",
 };
 
-/** Logo scale (0.5 to 2) and optional font stack chosen in the print settings. */
+const clampScale = (val: any, min: number, max: number, fallback: number = 100) =>
+ Math.min(max, Math.max(min, Number(val) || fallback)) / 100;
+
+const escapeHtmlSafe = (val: string) =>
+ val.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/** Logo scale, text/heading/QR scales, font stack, weight, accent color & custom text overrides. */
 export const getInvoiceBranding = (fullConfig: any) => {
  const b = fullConfig?.branding || {};
- const scale = Math.min(200, Math.max(50, Number(b.logoScale) || 100)) / 100;
+ const scale = clampScale(b.logoScale, 50, 300, 100);
+ const textScale = clampScale(b.textScale, 70, 180, 100);
+ const headingScale = clampScale(b.headingScale, 70, 180, 100);
+ const qrScale = clampScale(b.qrScale, 60, 200, 100);
  const fontKey = String(b.fontFamily || 'default');
- return { scale, fontKey, fontStack: INVOICE_FONT_STACKS[fontKey] || null };
+ const fontWeight: 'normal' | 'bold' = b.fontWeight === 'bold' ? 'bold' : 'normal';
+ const accentColor = typeof b.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(b.accentColor)
+ ? b.accentColor
+ : '#0f172a';
+ const invoiceTitle = typeof b.invoiceTitle === 'string' ? b.invoiceTitle.trim() : '';
+ const headerNote = typeof b.headerNote === 'string' ? b.headerNote.trim() : '';
+ const a4FooterText = typeof b.a4FooterText === 'string' ? b.a4FooterText.trim() : '';
+ return {
+ scale,
+ textScale,
+ headingScale,
+ qrScale,
+ fontKey,
+ fontStack: INVOICE_FONT_STACKS[fontKey] || null,
+ fontWeight,
+ accentColor,
+ invoiceTitle,
+ headerNote,
+ a4FooterText,
+ };
 };
 
 // --- HTML GENERATOR ---
@@ -89,6 +121,9 @@ export const getInvoiceHTML = async (
   const a4FontStack = branding.fontStack || "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
   const a4LogoHeight = Math.round(80 * branding.scale);
   const a4LogoWidth = Math.round(200 * branding.scale);
+  const a4QrSize = Math.round(140 * branding.qrScale);
+  const a4Px = (base: number, mult: number = branding.textScale) => `${Math.round(base * mult * 10) / 10}px`;
+  const a4BodyWeight = branding.fontWeight === 'bold' ? '600' : '400';
 
   const config = fullConfig.regular || {};
   // const pageSize = config.pageSize || fullConfig.pageSize || 'a4';
@@ -222,39 +257,39 @@ export const getInvoiceHTML = async (
   .invoice-table td { border-bottom: 1px solid #e2e8f0 !important; }
   .total-row.final { border: 2px solid black !important; background: #f1f5f9 !important; color: black !important; }
   }
-  body { font-family: ${a4FontStack}; color: #334155; background: #fff; padding: 30px; max-width: 800px; margin: 0 auto; line-height: 1.5; }
+  body { font-family: ${a4FontStack}; font-weight: ${a4BodyWeight}; color: #334155; background: #fff; padding: 30px; max-width: 800px; margin: 0 auto; line-height: 1.5; }
   .ar { font-family: 'Tahoma', sans-serif; direction: rtl; }
   .inv-header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #cbd5e1; padding-bottom: 20px; margin-bottom: 20px; }
   .inv-header .logo img { height: ${a4LogoHeight}px; width: ${a4LogoWidth}px; max-width: ${a4LogoWidth}px; object-fit: contain; }
   .inv-header .company { text-align: right; }
-  .inv-header .primary-title { font-size: 26px; font-weight: 800; color: #0f172a; margin-bottom: 4px; letter-spacing: -0.5px; }
-  .inv-header .secondary-title { font-size: 16px; font-weight: 600; color: #64748b; margin-bottom: 4px; }
-  .inv-header .company-name { font-size: 22px; font-weight: 800; color: #0f172a; margin-bottom: 4px; }
-  .inv-header .company div { font-size: 13px; color: #64748b; line-height: 1.6; }
+  .inv-header .primary-title { font-size: ${a4Px(26, branding.headingScale)}; font-weight: 800; color: ${branding.accentColor}; margin-bottom: 4px; letter-spacing: -0.5px; }
+  .inv-header .secondary-title { font-size: ${a4Px(16, branding.headingScale)}; font-weight: 600; color: #64748b; margin-bottom: 4px; }
+  .inv-header .company-name { font-size: ${a4Px(22, branding.headingScale)}; font-weight: 800; color: ${branding.accentColor}; margin-bottom: 4px; }
+  .inv-header .company div { font-size: ${a4Px(13)}; color: #64748b; line-height: 1.6; }
   .inv-header .company strong { color: #334155; }
   .inv-title { text-align: center; padding: 12px 0; margin-bottom: 25px; border-bottom: 1px solid #e2e8f0; background: #f8fafc; border-radius: 8px; }
-  .inv-title h2 { margin: 0; font-size: 18px; font-weight: 700; color: #0f172a; letter-spacing: 1.5px; text-transform: uppercase; }
+  .inv-title h2 { margin: 0; font-size: ${a4Px(18, branding.headingScale)}; font-weight: 700; color: ${branding.accentColor}; letter-spacing: 1.5px; text-transform: uppercase; }
   .meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 30px; }
   .meta-box { border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; background: #ffffff; box-shadow: 0 1px 3px rgba(0,0,0,0.02); }
-  .meta-box .title { font-size: 11px; text-transform: uppercase; font-weight: 700; color: #64748b; margin-bottom: 12px; letter-spacing: 0.8px; border-bottom: 1px solid #f1f5f9; padding-bottom: 8px; }
-  .meta-row { display: flex; justify-content: space-between; margin-bottom: 6px; font-size: 13px; color: #475569; }
+  .meta-box .title { font-size: ${a4Px(11)}; text-transform: uppercase; font-weight: 700; color: #64748b; margin-bottom: 12px; letter-spacing: 0.8px; border-bottom: 1px solid #f1f5f9; padding-bottom: 8px; }
+  .meta-row { display: flex; justify-content: space-between; margin-bottom: 6px; font-size: ${a4Px(13)}; color: #475569; }
   .meta-row strong { color: #0f172a; font-weight: 600; }
   .invoice-table { width: 100%; border-collapse: separate; border-spacing: 0; margin-bottom: 30px; border-radius: 8px; overflow: hidden; border: 1px solid #e2e8f0; }
-  .invoice-table th { background: #f8fafc; color: #475569; text-align: left; padding: 12px 16px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid #e2e8f0; }
+  .invoice-table th { background: #f8fafc; color: #475569; text-align: left; padding: 12px 16px; font-size: ${a4Px(12)}; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid #e2e8f0; }
   .invoice-table th.right { text-align: right; }
-  .invoice-table td { padding: 12px 16px; border-bottom: 1px solid #f1f5f9; font-size: 13.5px; color: #334155; }
+  .invoice-table td { padding: 12px 16px; border-bottom: 1px solid #f1f5f9; font-size: ${a4Px(13.5)}; color: #334155; }
   .invoice-table td.right { text-align: right; }
   .invoice-table tbody tr:last-child td { border-bottom: none; }
   .invoice-table tbody tr:hover td { background: #f8fafc; }
   .totals-container { display: flex; justify-content: flex-end; margin-bottom: 30px; }
   .totals-box { width: 320px; background: #ffffff; border-radius: 12px; border: 1px solid #e2e8f0; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.02); }
-  .total-row { display: flex; justify-content: space-between; padding: 8px 0; font-size: 13.5px; color: #475569; }
-  .total-row.final { background: #0f172a; color: #fff; font-weight: 700; font-size: 16px; padding: 16px; border-radius: 8px; margin-top: 12px; align-items: center; }
+  .total-row { display: flex; justify-content: space-between; padding: 8px 0; font-size: ${a4Px(13.5)}; color: #475569; }
+  .total-row.final { background: ${branding.accentColor}; color: #fff; font-weight: 700; font-size: ${a4Px(16, branding.headingScale)}; padding: 16px; border-radius: 8px; margin-top: 12px; align-items: center; }
   .total-row.discount { color: #ef4444; }
-  .footer { margin-top: 40px; text-align: center; font-size: 13px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 20px; }
-  .terms { background: #f8fafc; padding: 16px; border-radius: 8px; font-size: 12px; color: #64748b; margin-top: 24px; border: 1px solid #e2e8f0; line-height: 1.6; }
+  .footer { margin-top: 40px; text-align: center; font-size: ${a4Px(13)}; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 20px; }
+  .terms { background: #f8fafc; padding: 16px; border-radius: 8px; font-size: ${a4Px(12)}; color: #64748b; margin-top: 24px; border: 1px solid #e2e8f0; line-height: 1.6; }
   .qr-section { text-align: center; margin-top: 20px; }
-  .qr-section img { width: 140px; height: 140px; border: 1px solid #e2e8f0; border-radius: 12px; padding: 8px; background: #fff; box-shadow: 0 2px 4px rgba(0,0,0,0.05); }
+  .qr-section img { width: ${a4QrSize}px; height: ${a4QrSize}px; border: 1px solid #e2e8f0; border-radius: 12px; padding: 8px; background: #fff; box-shadow: 0 2px 4px rgba(0,0,0,0.05); }
   .bilingual-text { display: flex; align-items: baseline; gap: 5px; }
   </style>
  </head>
@@ -278,7 +313,8 @@ export const getInvoiceHTML = async (
 
  <!-- INVOICE TITLE (ZATCA Mandatory) -->
  <div class="inv-title">
- <h2>${invoice.type === 'order' ? tLabel('SALES ORDER / PENDING', 'امر بيع / معلق') : tLabel('Simplified Tax Invoice', 'فاتورة ضريبية مبسطة')}</h2>
+ <h2>${branding.invoiceTitle ? escapeHtmlSafe(branding.invoiceTitle) : (invoice.type === 'order' ? tLabel('SALES ORDER / PENDING', 'امر بيع / معلق') : tLabel('Simplified Tax Invoice', 'فاتورة ضريبية مبسطة'))}</h2>
+ ${branding.headerNote ? `<div style="margin-top: 4px; font-size: ${a4Px(12)}; color: #64748b;">${escapeHtmlSafe(branding.headerNote)}</div>` : ''}
  </div>
 
  <!-- META -->
@@ -430,7 +466,7 @@ export const getInvoiceHTML = async (
 `: ''}
 
  <div class="footer">
- <p>Thank you for your business! / شكراً لتعاملكم معنا</p>
+ <p>${branding.a4FooterText ? escapeHtmlSafe(branding.a4FooterText).replace(/\n/g, '<br/>') : 'Thank you for your business! / شكراً لتعاملكم معنا'}</p>
  </div>
  </body>
  </html>
@@ -452,7 +488,8 @@ export const getThermalInvoiceHTML = async (invoice: Invoice, businessRaw: Busin
  const branding = getInvoiceBranding(fullConfig);
  const thermalFontStack = branding.fontStack || "'Courier New', Courier, monospace";
  const thermalLogoHeight = Math.round(50 * branding.scale);
- const thermalLogoWidth = Math.min(260, Math.round(140 * branding.scale));
+ const thermalLogoWidth = Math.min(280, Math.round(140 * branding.scale));
+ const thermalQrSize = Math.round(90 * branding.qrScale);
  const printLanguage = fullConfig.printLanguage || 'english';
  const isBilingual = printLanguage === 'bilingual';
  const isRtl = printLanguage === 'arabic' || printLanguage === 'ar';
@@ -480,6 +517,12 @@ export const getThermalInvoiceHTML = async (invoice: Invoice, businessRaw: Busin
  footerText: 'Thank you for your visit!\nPowered by Billing Pro',
  fontSize: 'normal'
  };
+
+ const tBase = template.fontSize === 'small' ? 9 : template.fontSize === 'large' ? 13 : 11;
+ const tScale = (tBase / 11) * branding.textScale;
+ const tPx = (base: number, mult: number = tScale) => `${Math.round(base * mult * 10) / 10}px`;
+ const tHeadScale = (tBase / 11) * branding.headingScale;
+ const tWeight = branding.fontWeight === 'bold' ? '900' : '700';
 
  const showVatColumn = (invoice.taxAmount || 0) > 0;
 
@@ -578,9 +621,9 @@ export const getThermalInvoiceHTML = async (invoice: Invoice, businessRaw: Busin
  padding: 2mm 4mm;
  background: #fff;
  color: #000000 !important;
- font-weight: 900 !important;
- font-size: ${template.fontSize === 'small' ? '9px' : template.fontSize === 'large' ? '13px' : '11px'};
- line-height: 1.2;
+ font-weight: ${tWeight} !important;
+ font-size: ${tPx(11)};
+ line-height: 1.25;
  overflow: hidden;
  word-wrap: break-word;
  overflow-wrap: break-word;
@@ -597,17 +640,17 @@ export const getThermalInvoiceHTML = async (invoice: Invoice, businessRaw: Busin
 
  .center { text-align: center; }
  .right { text-align: right; }
- .bold { font-weight: 900 !important; font-size: 13px !important; }
+ .bold { font-weight: 900 !important; font-size: ${tPx(13)} !important; }
  
  /* Spacers */
  .hr { border-bottom: 1px dashed #000; margin: 5px 0; width: 100%; }
  .spacer { margin-bottom: 5px; }
 
  /* Header Section */
- .primary-title { font-size: 16px; font-weight: bold; text-transform: uppercase; margin-bottom: 2px; word-break: break-word; }
- .secondary-title { font-size: 12px; font-weight: normal; margin-bottom: 3px; word-break: break-word; }
- .header-title { font-size: 14px; font-weight: bold; text-transform: uppercase; margin-bottom: 3px; word-break: break-word; }
- .header-info { font-size: 11px; color: #000; word-break: break-word; }
+ .primary-title { font-size: ${tPx(16, tHeadScale)}; font-weight: bold; text-transform: uppercase; margin-bottom: 2px; word-break: break-word; }
+ .secondary-title { font-size: ${tPx(12, tHeadScale)}; font-weight: normal; margin-bottom: 3px; word-break: break-word; }
+ .header-title { font-size: ${tPx(14, tHeadScale)}; font-weight: bold; text-transform: uppercase; margin-bottom: 3px; word-break: break-word; }
+ .header-info { font-size: ${tPx(11)}; color: #000; word-break: break-word; }
 
  /* Grid Layout for Rows */
  .row { display: flex; justify-content: space-between; width: 100%; max-width: 100%; overflow: hidden; gap: 4px; }
@@ -615,20 +658,20 @@ export const getThermalInvoiceHTML = async (invoice: Invoice, businessRaw: Busin
  
  /* Items */
  .item-line { margin-bottom: 2px; max-width: 100%; overflow: hidden; }
- .item-name { width: 100%; display: block; font-weight: 900 !important; font-size: 12px; word-break: break-word; overflow-wrap: break-word; }
- .item-meta { display: flex; justify-content: space-between; font-size: 11px; margin-left: 5px; font-weight: 800; max-width: 100%; }
+ .item-name { width: 100%; display: block; font-weight: 900 !important; font-size: ${tPx(12)}; word-break: break-word; overflow-wrap: break-word; }
+ .item-meta { display: flex; justify-content: space-between; font-size: ${tPx(11)}; margin-left: 5px; font-weight: 800; max-width: 100%; }
  .item-calc { color: #000000 !important; font-weight: 900; white-space: nowrap; }
 
  /* Totals */
- .totals-row { display: flex; justify-content: space-between; margin-bottom: 2px; font-weight: 900; font-size: 12px; max-width: 100%; overflow: hidden; }
+ .totals-row { display: flex; justify-content: space-between; margin-bottom: 2px; font-weight: 900; font-size: ${tPx(12)}; max-width: 100%; overflow: hidden; }
  .totals-row span { min-width: 0; }
- .grand-total { border-top: 2px dashed #000; border-bottom: 2px dashed #000; padding: 5px 0; margin: 5px 0; font-size: 15px; font-weight: 900 !important; }
+ .grand-total { border-top: 2px dashed #000; border-bottom: 2px dashed #000; padding: 5px 0; margin: 5px 0; font-size: ${tPx(15, tHeadScale)}; font-weight: 900 !important; }
  
  /* QR */
- .qr-code { display: block; margin: 10px auto; width: 90px; height: 90px; }
+ .qr-code { display: block; margin: 10px auto; width: ${thermalQrSize}px; height: ${thermalQrSize}px; }
  
  /* Footer */
- .footer { text-align: center; font-size: 10px; margin-top: 10px; color: #000; }
+ .footer { text-align: center; font-size: ${tPx(10)}; margin-top: 10px; color: #000; }
  </style>
  </head>
  <body>
@@ -639,6 +682,8 @@ export const getThermalInvoiceHTML = async (invoice: Invoice, businessRaw: Busin
  ${business.primaryTitle ?`<div class="primary-title">${business.primaryTitle}</div>`: ''}
  ${business.secondaryTitle ?`<div class="secondary-title">${business.secondaryTitle}</div>`: ''}
  ${template.showBusinessName && business.name ? `<div class="header-title">${business.name}</div>` : ''}
+ ${branding.invoiceTitle ? `<div class="header-info" style="font-weight:900; text-transform:uppercase; margin:2px 0;">${escapeHtmlSafe(branding.invoiceTitle)}</div>` : ''}
+ ${branding.headerNote ? `<div class="header-info">${escapeHtmlSafe(branding.headerNote)}</div>` : ''}
  ${template.showAddress && business.address ? `<div class="header-info">${business.address}</div>` : ''}
  ${template.showVatNo && vatNumber && vatNumber.trim() ? `<div class="header-info">VAT: ${vatNumber.trim()}</div>` : ''}
  ${template.showContact && business.crNo ? `<div class="header-info">${t('CR No', 'سجل تجاري')}: ${business.crNo}</div>` : ''}

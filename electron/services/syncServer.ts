@@ -78,6 +78,7 @@ export class SyncServer {
     this.app.use(cors());
     // Size limits are per route: sync payloads need room, public guest posts do not.
     this.app.use('/api/sync', express.json({ limit: '50mb' }));
+    this.app.use('/api/zatca', express.json({ limit: '10mb' }));
 
     // Let the PC React UI query / regenerate the pairing token & LAN IP
     ipcMain.handle('sync:get-pin', () => this.getToken());
@@ -143,6 +144,37 @@ export class SyncServer {
         if (error) p.reject(new Error(error));
         else p.resolve(data);
         this.pendingRequests.delete(reqId);
+      }
+    });
+
+    ipcMain.on('sync:zatca:response', (event, { reqId, data, error }) => {
+      const p = this.pendingRequests.get(reqId);
+      if (p) {
+        if (error) p.reject(new Error(error));
+        else p.resolve(data);
+        this.pendingRequests.delete(reqId);
+      }
+    });
+
+    // Mobile / Tablet Capacitor terminals delegate ZATCA Phase 2 signing & submission here
+    this.app.post('/api/zatca/issue', requireToken, async (req, res) => {
+      try {
+        const data = await this.askRenderer('sync:zatca:request', {
+          action: 'issue',
+          invoice: req.body?.invoice,
+        });
+        res.json(data);
+      } catch (e: any) {
+        res.status(500).json({ error: e.message });
+      }
+    });
+
+    this.app.post('/api/zatca/status', requireToken, async (_req, res) => {
+      try {
+        const data = await this.askRenderer('sync:zatca:request', { action: 'status' });
+        res.json(data);
+      } catch (e: any) {
+        res.status(500).json({ error: e.message });
       }
     });
 

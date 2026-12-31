@@ -87,12 +87,21 @@ export interface ElectronAPI {
  sendGuestMenuResponse?: (reqId: string, data?: any, error?: string) => void;
  onGuestOrderRequest?: (callback: (data: any) => void) => () => void;
  sendGuestOrderResponse?: (reqId: string, data?: any, error?: string) => void;
+ onZatcaRequest?: (callback: (data: any) => void) => () => void;
+ sendZatcaResponse?: (reqId: string, data?: any, error?: string) => void;
  };
 
  // ZATCA
  zatca: {
  getConfig: () => Promise<any>;
  saveConfig: (config: any) => Promise<boolean>;
+ request?: (options: any) => Promise<{ ok: boolean; status: number; text: string }>;
+ generateCSR?: (options: any) => Promise<{ csr: string; privateKey: string }>;
+ signHash?: (hashBase64: string, privateKeyPem: string) => Promise<string>;
+ signInvoiceXml?: (unsignedXml: string, certificatePem: string, privateKeyPem: string) => Promise<{ signedXml: string; hash: string; qr: string }>;
+ getCertInfo?: (csid: string) => Promise<any>;
+ exportEncryptedBundle?: (passphrase: string) => Promise<string>;
+ importEncryptedBundle?: (bundleJson: string, passphrase: string) => Promise<any>;
  runDiagnostic?: () => Promise<Record<string, any>>;
  };
 

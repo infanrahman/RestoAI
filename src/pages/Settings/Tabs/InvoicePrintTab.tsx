@@ -11,8 +11,16 @@ import InvoiceBrandingCard from './components/InvoiceBrandingCard';
 import { DEFAULT_SLOTS, getPrinterSlots, applySlotsToLegacy, type PrinterSlot } from '../../../services/printerSlots';
 
 export interface InvoiceBranding {
- logoScale?: number; // % of default logo size: 50 to 200
- fontFamily?: string; // 'default' | 'arial' | 'tahoma' | 'verdana' | 'times' | 'courier'
+ logoScale?: number; // % of default logo size: 50 to 300
+ textScale?: number; // % of body text size: 70 to 180
+ headingScale?: number; // % of heading/title size: 70 to 180
+ qrScale?: number; // % of QR code size: 60 to 200
+ fontFamily?: string; // 'default' | 'arial' | 'tahoma' | 'verdana' | 'segoe' | 'cairo' | 'georgia' | 'times' | 'courier' | 'consolas'
+ fontWeight?: 'normal' | 'bold';
+ accentColor?: string; // A4 total banner & accent color
+ invoiceTitle?: string; // Optional custom invoice title override
+ headerNote?: string; // Optional header note shown under business info
+ a4FooterText?: string; // Optional custom A4 footer text
 }
 
 export interface PrinterConfig {
@@ -80,7 +88,18 @@ const InvoicePrintTab: React.FC = () => {
  termsContent: '',
  printCompanyName: true,
  printToken: false,
- branding: { logoScale: 100, fontFamily: 'default' },
+ branding: {
+ logoScale: 100,
+ textScale: 100,
+ headingScale: 100,
+ qrScale: 100,
+ fontFamily: 'default',
+ fontWeight: 'normal',
+ accentColor: '#0f172a',
+ invoiceTitle: '',
+ headerNote: '',
+ a4FooterText: ''
+ },
  thermalTemplate: {
  showLogo: true,
  showBusinessName: true,

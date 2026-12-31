@@ -70,6 +70,10 @@ contextBridge.exposeInMainWorld('electron', {
         signHash: (hashBase64: string, privateKeyPem: string) => ipcRenderer.invoke('zatca:sign-hash', { hashBase64, privateKeyPem }),
         signInvoiceXml: (unsignedXml: string, certificatePem: string, privateKeyPem: string) =>
             ipcRenderer.invoke('zatca:sign-invoice-xml', { unsignedXml, certificatePem, privateKeyPem }),
+        getCertInfo: (csid: string) => ipcRenderer.invoke('zatca:get-cert-info', { csid }),
+        exportEncryptedBundle: (passphrase: string) => ipcRenderer.invoke('zatca:export-encrypted-bundle', { passphrase }),
+        importEncryptedBundle: (bundleJson: string, passphrase: string) =>
+            ipcRenderer.invoke('zatca:import-encrypted-bundle', { bundleJson, passphrase }),
         runDiagnostic: () => ipcRenderer.invoke('zatca:run-diagnostic'),
     },
 
@@ -110,6 +114,14 @@ contextBridge.exposeInMainWorld('electron', {
         },
         sendGuestOrderResponse: (reqId: string, data?: any, error?: string) =>
             ipcRenderer.send('sync:guest:order:response', { reqId, data, error }),
+
+        onZatcaRequest: (callback: (data: any) => void) => {
+            const subscription = (_event: IpcRendererEvent, data: any) => callback(data);
+            ipcRenderer.on('sync:zatca:request', subscription);
+            return () => ipcRenderer.off('sync:zatca:request', subscription);
+        },
+        sendZatcaResponse: (reqId: string, data?: any, error?: string) =>
+            ipcRenderer.send('sync:zatca:response', { reqId, data, error }),
     },
 
     // Auto Updater

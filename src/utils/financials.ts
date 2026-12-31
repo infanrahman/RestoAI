@@ -4,8 +4,47 @@
  * using deterministic Half-Up decimal rounding and integer-halala (1 SAR = 100 halalas) arithmetic.
  */
 
+export type ZatcaTaxCategory = 'S' | 'Z' | 'E' | 'O';
+
+export const ZATCA_EXEMPTION_PRESETS: Record<'Z' | 'E' | 'O', { code: string; reason: string; label: string }[]> = {
+  Z: [
+    { code: 'VATEX-SA-32', reason: 'Export of goods', label: 'Export of goods (VATEX-SA-32)' },
+    { code: 'VATEX-SA-33', reason: 'Export of services', label: 'Export of services (VATEX-SA-33)' },
+    { code: 'VATEX-SA-34-1', reason: 'International transport of Goods', label: 'International transport (VATEX-SA-34-1)' },
+    { code: 'VATEX-SA-35', reason: 'Medicines and medical equipment', label: 'Qualifying medicines & medical equipment (VATEX-SA-35)' },
+    { code: 'VATEX-SA-36', reason: 'Qualifying metals', label: 'Qualifying investment metals (VATEX-SA-36)' },
+    { code: 'VATEX-SA-EDU', reason: 'Private education to citizen', label: 'Private education to Saudi citizen (VATEX-SA-EDU)' },
+    { code: 'VATEX-SA-HEA', reason: 'Private healthcare to citizen', label: 'Private healthcare to Saudi citizen (VATEX-SA-HEA)' },
+  ],
+  E: [
+    { code: 'VATEX-SA-29', reason: 'Financial services mentioned in Article 29 of the VAT Regulations', label: 'Financial services — Art. 29 (VATEX-SA-29)' },
+    { code: 'VATEX-SA-29-7', reason: 'Life insurance services mentioned in Article 29 of the VAT Regulations', label: 'Life insurance — Art. 29(7) (VATEX-SA-29-7)' },
+    { code: 'VATEX-SA-30', reason: 'Real estate transactions mentioned in Article 30 of the VAT Regulations', label: 'Residential real estate — Art. 30 (VATEX-SA-30)' },
+  ],
+  O: [
+    { code: 'VATEX-SA-OOS', reason: 'Not subject to VAT', label: 'Out of scope / Not subject to VAT (VATEX-SA-OOS)' },
+  ],
+};
+
+export const resolveZatcaExemptionMeta = (
+  category: ZatcaTaxCategory,
+  code?: string,
+  reason?: string
+): { exemptionCode?: string; exemptionReason?: string } => {
+  if (category === 'S') return {};
+  const presets = ZATCA_EXEMPTION_PRESETS[category];
+  const matched = code ? presets.find((p) => p.code === code) : undefined;
+  const resolvedCode = (code && code.trim()) || presets[0].code;
+  const resolvedReason = (reason && reason.trim()) || matched?.reason || presets[0].reason;
+  return {
+    exemptionCode: resolvedCode,
+    exemptionReason: resolvedReason,
+  };
+};
+
 export interface LineItem {
   name?: string;
+  arabicName?: string;
   price: number;
   quantity: number;
   discount?: number; // Percentage or fixed amount
@@ -14,6 +53,9 @@ export interface LineItem {
   chargeType?: 'percentage' | 'fixed';
   taxRate: number;
   taxType: 'inclusive' | 'exclusive';
+  zatcaTaxCategory?: ZatcaTaxCategory;
+  zatcaExemptionCode?: string;
+  zatcaExemptionReason?: string;
   netAmount?: number; // Fallback only when price is 0/omitted
 }
 
@@ -26,12 +68,16 @@ export interface LineResult {
   total: number; // KSA-12: RoundingAmount = taxableAmount + taxAmount (2 decimals)
   unitPriceTaxable: number; // BT-146: PriceAmount before tax (2 to 6 decimals)
   taxRate: number; // Effective VAT percentage (e.g. 15 or 0)
-  taxCategory: 'S' | 'O'; // UN/ECE 5305 category ('S' for >0%, 'O' for 0%)
+  taxCategory: ZatcaTaxCategory; // UN/ECE 5305 category ('S', 'Z', 'E', 'O')
+  taxExemptionCode?: string; // Mandatory VATEX-SA-* code when category is Z/E/O
+  taxExemptionReason?: string; // Mandatory exemption reason text when category is Z/E/O
 }
 
 export interface TaxCategoryBreakdown {
-  category: 'S' | 'O';
+  category: ZatcaTaxCategory;
   rate: number;
+  exemptionCode?: string;
+  exemptionReason?: string;
   taxableAmount: number; // BT-116: Category taxable base (2 decimals)
   taxAmount: number; // BT-117: Category VAT amount = round(BT-116 * rate / 100) (2 decimals)
   allowanceAmount: number; // Document-level allowance allocated to this category (2 decimals)
@@ -55,6 +101,29 @@ export interface DocumentTotalsResult {
   balance: number; // Alias for payableAmount
   taxSubtotals: TaxCategoryBreakdown[]; // BG-23: VAT breakdown grouped by category/rate
 }
+
+/**
+ * Resolves the effective VAT rate for an item given global tax settings.
+ * - Returns 0 when global `applyTax` is disabled or the item is explicitly marked `taxExempt`.
+ * - Uses the item's positive `taxRate` when set (> 0).
+ * - Falls back to `globalTaxRate` when `applyTax` is enabled and the item has no explicit rate (0/undefined).
+ */
+export const resolveEffectiveItemTaxRate = (
+  item: { taxRate?: number | null; taxExempt?: boolean; zatcaTaxCategory?: ZatcaTaxCategory },
+  globalTaxRate: number = 15,
+  applyTax: boolean = true
+): number => {
+  if (!applyTax) return 0;
+  if (item.taxExempt) return 0;
+  if (item.zatcaTaxCategory && item.zatcaTaxCategory !== 'S') return 0;
+  if (item.taxRate !== undefined && item.taxRate !== null && Number(item.taxRate) === 0 && item.zatcaTaxCategory) {
+    return 0;
+  }
+  if (item.taxRate !== undefined && item.taxRate !== null && Number(item.taxRate) > 0) {
+    return Number(item.taxRate);
+  }
+  return Number(globalTaxRate) > 0 ? Number(globalTaxRate) : 0;
+};
 
 /**
  * Deterministic Half-Up decimal rounding to `decimals` places.
@@ -123,10 +192,19 @@ export const calculateLineItem = (item: LineItem, applyTax: boolean = true): Lin
     chargeType = 'fixed',
     taxRate = 0,
     taxType = 'exclusive',
+    zatcaTaxCategory,
+    zatcaExemptionCode,
+    zatcaExemptionReason,
     netAmount,
   } = item;
 
-  const effectiveTaxRate = applyTax && taxRate > 0 ? taxRate : 0;
+  const isExplicitZeroCategory = zatcaTaxCategory === 'Z' || zatcaTaxCategory === 'E' || zatcaTaxCategory === 'O';
+  const effectiveTaxRate = applyTax && !isExplicitZeroCategory && taxRate > 0 ? taxRate : 0;
+  const resolvedCategory: ZatcaTaxCategory =
+    effectiveTaxRate > 0
+      ? 'S'
+      : (zatcaTaxCategory === 'Z' || zatcaTaxCategory === 'E' || zatcaTaxCategory === 'O' ? zatcaTaxCategory : 'Z');
+  const exemptionMeta = resolveZatcaExemptionMeta(resolvedCategory, zatcaExemptionCode, zatcaExemptionReason);
   const vatDecimal = effectiveTaxRate / 100;
 
   // 1. Determine raw tax-exclusive unit price
@@ -201,7 +279,9 @@ export const calculateLineItem = (item: LineItem, applyTax: boolean = true): Lin
     total,
     unitPriceTaxable,
     taxRate: effectiveTaxRate,
-    taxCategory: effectiveTaxRate > 0 ? 'S' : 'O',
+    taxCategory: resolvedCategory,
+    taxExemptionCode: exemptionMeta.exemptionCode,
+    taxExemptionReason: exemptionMeta.exemptionReason,
   };
 };
 
@@ -262,23 +342,36 @@ export const calculateDocumentTotals = (
   const taxExclusiveHalala = Math.max(0, lineExtensionHalala - allowanceHalala + chargeHalala);
   const taxExclusiveAmount = fromHalala(taxExclusiveHalala);
 
-  // Group lines by VAT category and rate for BG-23 (cac:TaxSubtotal)
-  const groupMap = new Map<string, { category: 'S' | 'O'; rate: number; lineExtHalala: number }>();
+  // Group lines by VAT category, rate, and exemption code for BG-23 (cac:TaxSubtotal)
+  const groupMap = new Map<
+    string,
+    { category: ZatcaTaxCategory; rate: number; exemptionCode?: string; exemptionReason?: string; lineExtHalala: number }
+  >();
   items.forEach(item => {
     const rate = applyTax && (item.taxRate ?? 15) > 0 ? (item.taxRate ?? 15) : 0;
-    const category: 'S' | 'O' = rate > 0 ? 'S' : 'O';
-    const key = `${category}:${rate.toFixed(2)}`;
-    const existing = groupMap.get(key) || { category, rate, lineExtHalala: 0 };
+    const category: ZatcaTaxCategory = rate > 0 ? 'S' : (item.taxCategory && item.taxCategory !== 'S' ? item.taxCategory : 'Z');
+    const exMeta = resolveZatcaExemptionMeta(category, item.taxExemptionCode, item.taxExemptionReason);
+    const key = `${category}:${rate.toFixed(2)}:${exMeta.exemptionCode || ''}`;
+    const existing = groupMap.get(key) || {
+      category,
+      rate,
+      exemptionCode: exMeta.exemptionCode,
+      exemptionReason: exMeta.exemptionReason,
+      lineExtHalala: 0,
+    };
     existing.lineExtHalala += toHalala(item.taxableAmount);
     groupMap.set(key, existing);
   });
 
   if (groupMap.size === 0) {
     const defaultRate = applyTax ? 15 : 0;
-    const defaultCategory: 'S' | 'O' = defaultRate > 0 ? 'S' : 'O';
-    groupMap.set(`${defaultCategory}:${defaultRate.toFixed(2)}`, {
+    const defaultCategory: ZatcaTaxCategory = defaultRate > 0 ? 'S' : 'Z';
+    const exMeta = resolveZatcaExemptionMeta(defaultCategory);
+    groupMap.set(`${defaultCategory}:${defaultRate.toFixed(2)}:${exMeta.exemptionCode || ''}`, {
       category: defaultCategory,
       rate: defaultRate,
+      exemptionCode: exMeta.exemptionCode,
+      exemptionReason: exMeta.exemptionReason,
       lineExtHalala: 0,
     });
   }
@@ -311,6 +404,8 @@ export const calculateDocumentTotals = (
     return {
       category: g.category,
       rate: g.rate,
+      exemptionCode: g.exemptionCode,
+      exemptionReason: g.exemptionReason,
       taxableAmount: catTaxableAmount,
       taxAmount: catTaxAmount,
       allowanceAmount: fromHalala(allocAllowanceHalala),
@@ -378,14 +473,20 @@ export const calculateZatcaMonetarySummary = (invoice: {
       ? (item.chargeType || 'fixed')
       : 'fixed';
 
-    const taxRate = item.taxRate !== undefined && item.taxRate !== null
-      ? Number(item.taxRate)
-      : defaultTaxRate;
+    const isItemExempt = Boolean(item.taxExempt) || (item.zatcaTaxCategory && item.zatcaTaxCategory !== 'S');
+    const taxRate = isItemExempt
+      ? 0
+      : item.taxRate !== undefined && item.taxRate !== null
+        ? Number(item.taxRate)
+        : defaultTaxRate;
     const taxType: 'inclusive' | 'exclusive' = item.taxType || defaultTaxType;
+    const itemCategory: ZatcaTaxCategory | undefined =
+      item.zatcaTaxCategory || (taxRate === 0 ? (item.taxExempt ? 'E' : 'Z') : 'S');
 
     const calc = calculateLineItem(
       {
         name: item.name || `Item ${idx + 1}`,
+        arabicName: item.arabicName || item.nameAr,
         price: Number(item.price || 0),
         quantity: Number(item.quantity || 0),
         discount: discountVal,
@@ -394,6 +495,9 @@ export const calculateZatcaMonetarySummary = (invoice: {
         chargeType,
         taxRate,
         taxType,
+        zatcaTaxCategory: itemCategory,
+        zatcaExemptionCode: item.zatcaExemptionCode,
+        zatcaExemptionReason: item.zatcaExemptionReason,
         netAmount: item.netAmount !== undefined ? Number(item.netAmount) : undefined,
       },
       true
@@ -402,6 +506,7 @@ export const calculateZatcaMonetarySummary = (invoice: {
     return {
       id: idx + 1,
       name: item.name || `Item ${idx + 1}`,
+      arabicName: item.arabicName || item.nameAr,
       quantity: Number(item.quantity || 0),
       originalPrice: Number(item.price || 0),
       taxType,

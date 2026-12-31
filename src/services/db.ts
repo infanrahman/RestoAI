@@ -53,6 +53,10 @@ export interface Item extends SyncEntity {
  purchasePrice: number;
  taxType: 'inclusive' | 'exclusive';
  taxRate: number;
+ taxExempt?: boolean;
+ zatcaTaxCategory?: 'S' | 'Z' | 'E' | 'O';
+ zatcaExemptionCode?: string;
+ zatcaExemptionReason?: string;
  stock: number;
  minStock: number;
  location?: string;
@@ -101,6 +105,13 @@ export interface Invoice extends SyncEntity {
  customerContact?: string; // Legacy/Fallback
  customerVatNumber?: string;
  customerAddress?: string;
+ customerCrNumber?: string;
+ customerPartyIdScheme?: 'CRN' | '700' | 'MOM' | 'MLS' | 'SAG' | 'NAT' | 'GCC' | 'OTH';
+ customerBuildingNumber?: string;
+ customerStreetName?: string;
+ customerDistrict?: string;
+ customerCity?: string;
+ customerPostalCode?: string;
  items: InvoiceItem[];
  subTotal: number;
  taxAmount: number;
@@ -117,7 +128,7 @@ export interface Invoice extends SyncEntity {
  dueDate?: Date;
  taxRate?: number;
  taxType?: 'inclusive' | 'exclusive'; // Added taxType
- type?: 'invoice' | 'order' | 'return'; // Default to 'invoice'
+ type?: 'invoice' | 'order' | 'return' | 'debit_note' | 'prepayment'; // Default to 'invoice'
  originalInvoiceNumber?: string; // Referenced original invoice number for returns / credit notes (BT-25 / BR-KSA-56)
  orderType?: 'dine_in' | 'parcel' | 'pickup' | 'delivery' | 'room_service'; // Added for cafe & hotel mode
  orderSource?: 'device' | 'pc'; // Waiter tablet / phone order
@@ -131,11 +142,16 @@ export interface Invoice extends SyncEntity {
  zatcaUuid?: string; // Persistent UUID v4 for XML <cbc:UUID> and ZATCA reporting
  zatcaIcv?: number; // Persisted ICV counter assigned to this invoice
  zatcaPih?: string; // Persisted PIH hash used when signing this invoice
- zatcaStatus?: 'REPORTED' | 'ERROR' | 'PENDING'; // New: ZATCA Reporting Status
+ zatcaStatus?: 'REPORTED' | 'CLEARED' | 'ERROR' | 'PENDING'; // ZATCA Reporting / Clearance Status
+ zatcaSubtype?: 'simplified' | 'standard'; // 'simplified' (0200000 B2C) | 'standard' (0100000 B2B)
+ zatcaReason?: string; // BR-KSA-17 InstructionNote for 381 Credit Note / 383 Debit Note
+ zatcaWarnings?: string; // JSON string of ZATCA warningMessages if any
  zatcaHash?: string; // New: XML Hash
  zatcaXml?: string; // New: Raw XML for offline queueing
  zatcaError?: string; // New: Detailed error message
  shiftId?: string; // New: Link to drawer session
+ cashierId?: string;
+ cashierName?: string;
  tableNumber?: string; // Dine-In table identifier (e.g. "Table 3")
  roomId?: string; // Hotel PMS Room ID when charged to room
  roomNumber?: string; // Hotel PMS Room Number (e.g. "101")
@@ -163,6 +179,10 @@ export interface InvoiceItem {
  unit?: string;
  taxType?: 'inclusive' | 'exclusive';
  taxRate?: number;
+ taxExempt?: boolean;
+ zatcaTaxCategory?: 'S' | 'Z' | 'E' | 'O';
+ zatcaExemptionCode?: string;
+ zatcaExemptionReason?: string;
  taxAmount?: number; // Added for line-level tracking
  discountAmount?: number; // Prorated discount from global, or explicit line discount
  chargeAmount?: number; // Optional line-level charge (BT-141)
@@ -249,6 +269,15 @@ export interface Customer extends SyncEntity {
  email?: string;
  address?: string;
  vatNumber?: string;
+ crNumber?: string;
+ partyIdScheme?: 'CRN' | '700' | 'MOM' | 'MLS' | 'SAG' | 'NAT' | 'GCC' | 'OTH';
+ buildingNumber?: string;
+ streetName?: string;
+ plotIdentification?: string;
+ district?: string;
+ city?: string;
+ postalCode?: string;
+ countryCode?: string;
  totalSpent: number;
  balance: number; // New: Outstanding Credit Balance
  creditLimit?: number; // Added credit limit
@@ -366,6 +395,8 @@ export interface Branch extends SyncEntity {
  gstin?: string; // Tax Registration No
  vatNo?: string; // Legacy/Additional VAT No
  crNo?: string; // Commercial Registration No
+ partyIdScheme?: 'CRN' | '700' | 'MOM' | 'MLS' | 'SAG' | 'NAT' | 'GCC' | 'OTH';
+ vatGroupMemberTin?: string;
  buildingNumber?: string;
  district?: string;
  city?: string;
@@ -1159,4 +1190,187 @@ export const resetApplicationData = async (options?: { preserveUserIds?: string[
  localStorage.removeItem(key);
  }
  });
+};
+
+
+export const generateUniqueInvoiceNumber = async (
+  docType: 'invoice' | 'order' | 'return' | 'credit_note' | 'debit_note' | 'prepayment' = 'invoice',
+  customInvoicePrefix?: string
+): Promise<string> => {
+  const rawPrefix =
+    docType === 'order'
+      ? 'SO-'
+      : docType === 'return' || docType === 'credit_note'
+        ? 'CN-'
+        : docType === 'debit_note'
+          ? 'DN-'
+          : docType === 'prepayment'
+            ? 'ADV-'
+            : (customInvoicePrefix?.trim() || 'INV-');
+
+  const existingNumbers = new Set<string>();
+  let maxSeqForPrefix = 0;
+
+  await db.invoices.each((inv) => {
+    const numStr = (inv.invoiceNumber || '').trim();
+    if (!numStr) return;
+    existingNumbers.add(numStr.toUpperCase());
+
+    if (numStr.toUpperCase().startsWith(rawPrefix.toUpperCase())) {
+      const tail = numStr.slice(rawPrefix.length).replace(/\D/g, '');
+      const parsed = parseInt(tail, 10);
+      if (!isNaN(parsed) && parsed > maxSeqForPrefix) {
+        maxSeqForPrefix = parsed;
+      }
+    }
+  });
+
+  let nextSeq = maxSeqForPrefix + 1;
+  let candidate = `${rawPrefix}${nextSeq.toString().padStart(3, '0')}`;
+  while (existingNumbers.has(candidate.toUpperCase())) {
+    nextSeq += 1;
+    candidate = `${rawPrefix}${nextSeq.toString().padStart(3, '0')}`;
+  }
+  return candidate;
+};
+
+export const generateNextDocumentNumber = generateUniqueInvoiceNumber;
+
+export interface ResolvedBusinessDetails {
+  name: string;
+  address: string;
+  streetName: string;
+  buildingNumber: string;
+  district: string;
+  citySubdivisionName: string;
+  city: string;
+  cityName: string;
+  pincode: string;
+  postalZone: string;
+  phone: string;
+  email: string;
+  gstin: string;
+  vatNo: string;
+  crNo: string;
+  partyIdScheme?: 'CRN' | '700' | 'MOM' | 'MLS' | 'SAG' | 'NAT' | 'GCC' | 'OTH';
+  vatGroupMemberTin?: string;
+  logoUrl: string;
+  country: string;
+  taxName: string;
+  taxRate: number;
+  terms: string;
+  primaryTitle: string;
+  secondaryTitle: string;
+}
+
+export const resolveStoredBusinessDetails = async (
+  override?: Record<string, any> | null,
+  explicitBranchId?: string
+): Promise<ResolvedBusinessDetails> => {
+  let lsProfile: Record<string, any> = {};
+  let lsDetails: Record<string, any> = {};
+  try {
+    const rawP = localStorage.getItem('businessProfile');
+    if (rawP) lsProfile = JSON.parse(rawP) || {};
+  } catch { /* ignore */ }
+  try {
+    const rawD = localStorage.getItem('businessDetails');
+    if (rawD) lsDetails = JSON.parse(rawD) || {};
+  } catch { /* ignore */ }
+
+  let branchData: Record<string, any> = {};
+  try {
+    const targetBranchId = explicitBranchId || getCurrentBranchId();
+    let branch = targetBranchId ? await db.branches.get(targetBranchId) : undefined;
+    if (!branch) {
+      branch = await db.branches.toCollection().first();
+    }
+    if (branch) {
+      const branchVat = (branch.gstin || branch.vatNo || '').trim();
+      branchData = {
+        name: branch.name && branch.name !== 'Default Store' ? branch.name : (lsDetails.name || lsProfile.name || branch.name || ''),
+        address: branch.location || '',
+        buildingNumber: branch.buildingNumber || '',
+        district: branch.district || '',
+        city: branch.city || '',
+        pincode: branch.pincode ? String(branch.pincode) : '',
+        phone: branch.phone || '',
+        email: branch.email || '',
+        gstin: branchVat,
+        vatNo: branchVat,
+        crNo: branch.crNo || '',
+        partyIdScheme: branch.partyIdScheme || 'CRN',
+        vatGroupMemberTin: branch.vatGroupMemberTin || '',
+        logoUrl: branch.logoUrl || '',
+        country: branch.country || 'Saudi Arabia',
+        taxName: branch.taxName || 'VAT',
+        taxRate: branch.taxRate,
+        terms: branch.terms || '',
+        primaryTitle: branch.primaryTitle || '',
+        secondaryTitle: branch.secondaryTitle || '',
+      };
+    }
+  } catch { /* ignore */ }
+
+  const pickNonEmpty = (...vals: any[]) => {
+    for (const v of vals) {
+      if (v !== undefined && v !== null && String(v).trim() !== '' && v !== 'My Shop' && v !== 'Business') {
+        return v;
+      }
+    }
+    for (const v of vals) {
+      if (v !== undefined && v !== null && String(v).trim() !== '') return v;
+    }
+    return '';
+  };
+
+  const vat = String(
+    pickNonEmpty(
+      override?.gstin,
+      override?.vatNo,
+      lsDetails.gstin,
+      lsDetails.vatNo,
+      lsProfile.gstin,
+      lsProfile.vatNo,
+      branchData.gstin,
+      branchData.vatNo
+    )
+  ).trim();
+
+  const resolved = {
+    name: pickNonEmpty(override?.name, lsDetails.name, lsProfile.name, branchData.name) || 'My Shop',
+    address: pickNonEmpty(override?.address, lsDetails.address, lsProfile.address, branchData.address),
+    streetName: pickNonEmpty(override?.streetName, override?.address, lsDetails.address, lsProfile.address, branchData.address),
+    buildingNumber: pickNonEmpty(override?.buildingNumber, lsDetails.buildingNumber, lsProfile.buildingNumber, branchData.buildingNumber),
+    district: pickNonEmpty(override?.district, override?.citySubdivisionName, lsDetails.district, lsProfile.district, branchData.district),
+    citySubdivisionName: pickNonEmpty(override?.citySubdivisionName, override?.district, lsDetails.district, lsProfile.district, branchData.district),
+    city: pickNonEmpty(override?.city, override?.cityName, lsDetails.city, lsProfile.city, branchData.city),
+    cityName: pickNonEmpty(override?.cityName, override?.city, lsDetails.city, lsProfile.city, branchData.city),
+    pincode: String(pickNonEmpty(override?.pincode, override?.postalZone, lsDetails.pincode, lsProfile.pincode, branchData.pincode)),
+    postalZone: String(pickNonEmpty(override?.postalZone, override?.pincode, lsDetails.pincode, lsProfile.pincode, branchData.pincode)),
+    phone: pickNonEmpty(override?.phone, lsDetails.phone, lsProfile.phone, branchData.phone),
+    email: pickNonEmpty(override?.email, lsDetails.email, lsProfile.email, branchData.email),
+    gstin: vat,
+    vatNo: vat,
+    crNo: pickNonEmpty(override?.crNo, lsDetails.crNo, lsProfile.crNo, branchData.crNo),
+    partyIdScheme: (pickNonEmpty(override?.partyIdScheme, lsDetails.partyIdScheme, lsProfile.partyIdScheme, branchData.partyIdScheme) || 'CRN') as ResolvedBusinessDetails['partyIdScheme'],
+    vatGroupMemberTin: String(pickNonEmpty(override?.vatGroupMemberTin, lsDetails.vatGroupMemberTin, lsProfile.vatGroupMemberTin, branchData.vatGroupMemberTin) || ''),
+    logoUrl: pickNonEmpty(override?.logoUrl, lsDetails.logoUrl, lsProfile.logoUrl, branchData.logoUrl),
+    country: pickNonEmpty(override?.country, lsDetails.country, lsProfile.country, branchData.country) || 'Saudi Arabia',
+    taxName: pickNonEmpty(override?.taxName, lsDetails.taxName, lsProfile.taxName, branchData.taxName) || 'VAT',
+    taxRate: override?.taxRate ?? lsDetails.taxRate ?? lsProfile.taxRate ?? branchData.taxRate ?? 15,
+    terms: pickNonEmpty(override?.terms, lsDetails.terms, lsProfile.terms, branchData.terms),
+    primaryTitle: pickNonEmpty(override?.primaryTitle, lsDetails.primaryTitle, lsProfile.primaryTitle, branchData.primaryTitle),
+    secondaryTitle: pickNonEmpty(override?.secondaryTitle, lsDetails.secondaryTitle, lsProfile.secondaryTitle, branchData.secondaryTitle),
+  };
+
+  if (!localStorage.getItem('businessDetails') && (resolved.gstin || (resolved.name && resolved.name !== 'My Shop' && resolved.name !== 'Default Store'))) {
+    try {
+      const serialized = JSON.stringify(resolved);
+      localStorage.setItem('businessDetails', serialized);
+      localStorage.setItem('businessProfile', serialized);
+    } catch { /* ignore */ }
+  }
+
+  return resolved;
 };

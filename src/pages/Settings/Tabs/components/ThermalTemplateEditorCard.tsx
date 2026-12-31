@@ -25,10 +25,11 @@ const ThermalTemplateEditorCard: React.FC<Props> = ({ config, updateConfig }) =>
  const { t } = useTranslation();
  const logoUrl = React.useMemo(() => readBusinessLogo(), []);
  const branding = config.branding || {};
- const logoScale = Math.min(200, Math.max(50, Number(branding.logoScale) || 100)) / 100;
+ const logoScale = Math.min(300, Math.max(50, Number(branding.logoScale) || 100)) / 100;
+ const textScale = Math.min(180, Math.max(70, Number(branding.textScale) || 100)) / 100;
  const thermalFontStack = INVOICE_FONT_STACKS[String(branding.fontFamily || 'default')] || "'Courier New', Courier, monospace";
  const previewLogoHeight = Math.round(50 * logoScale);
- const previewLogoWidth = Math.min(260, Math.round(140 * logoScale));
+ const previewLogoWidth = Math.min(280, Math.round(140 * logoScale));
 
  const template = config.thermalTemplate || {
  showLogo: true,
@@ -201,7 +202,7 @@ const ThermalTemplateEditorCard: React.FC<Props> = ({ config, updateConfig }) =>
  <div className="w-[68mm] bg-white text-black p-4 border border-slate-200 text-left relative overflow-hidden"
  style={{ 
  fontFamily: thermalFontStack,
- fontSize: template.fontSize === 'small' ? '9px' : template.fontSize === 'large' ? '13px' : '11px',
+ fontSize: `${Math.round((template.fontSize === 'small' ? 9 : template.fontSize === 'large' ? 13 : 11) * textScale * 10) / 10}px`,
  lineHeight: '1.2'
  }}>
  

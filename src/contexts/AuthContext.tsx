@@ -15,6 +15,7 @@ interface AuthContextType {
  switchBranch: (branchId: string) => void;
  isAuthenticated: boolean;
  isAdmin: boolean;
+ isManagerOrAdmin: boolean;
  hasPermission: (permission: string) => boolean;
  logActivity: (action: string, details?: string) => Promise<void>;
 }
@@ -307,6 +308,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
  switchBranch,
  isAuthenticated: !!user,
  isAdmin: user?.role === 'admin',
+ isManagerOrAdmin: user?.role === 'admin',
  hasPermission,
  logActivity
  }}>

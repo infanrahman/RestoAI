@@ -56,8 +56,8 @@ export class SyncAuthFailure extends Error {
 export class SyncEngine {
   private static syncInterval: any;
   private static isSyncing = false;
-  private static hostUrl = localStorage.getItem('syncHostUrl') || '';
-  private static syncPin = localStorage.getItem('syncPin') || '';
+  private static hostUrl = typeof localStorage !== 'undefined' ? (localStorage.getItem('syncHostUrl') || '') : '';
+  private static syncPin = typeof localStorage !== 'undefined' ? (localStorage.getItem('syncPin') || '') : '';
   private static _connectionStatus: ConnectionStatus = 'disconnected';
   private static _statusListeners: Array<(s: ConnectionStatus) => void> = [];
   private static _isDiscovering = false;
@@ -644,6 +644,38 @@ export class SyncEngine {
       }
     });
     if (typeof unsubGuestOrder === 'function') this._masterUnsubs.push(unsubGuestOrder);
+
+    // Mobile / Tablet LAN ZATCA Phase 2 Delegation Listener
+    const unsubZatca = window.electron.sync.onZatcaRequest?.(async (payload: { reqId: string; payload: { action?: string; invoice?: any } }) => {
+      const { reqId, payload: reqData } = payload;
+      try {
+        if (reqData?.action === 'status') {
+          const cfg = window.electron?.zatca?.getConfig ? await window.electron.zatca.getConfig() : null;
+          window.electron!.sync.sendZatcaResponse?.(reqId, {
+            status: cfg?.status || 'NOT_ONBOARDED',
+            environment: cfg?.environment || 'PRODUCTION',
+          });
+          return;
+        }
+        if (reqData?.action === 'issue' && reqData.invoice) {
+          const revived = reviveDates(reqData.invoice);
+          if (revived?.id) {
+            const existing = await db.invoices.get(revived.id);
+            if (!existing) {
+              await db.invoices.put(revived);
+            }
+          }
+          const { signAndReportZatcaDocument } = await import('./zatcaXml');
+          const outcome = await signAndReportZatcaDocument(revived);
+          window.electron!.sync.sendZatcaResponse?.(reqId, outcome);
+          return;
+        }
+        window.electron!.sync.sendZatcaResponse?.(reqId, undefined, 'Unsupported ZATCA delegation action');
+      } catch (e: any) {
+        window.electron!.sync.sendZatcaResponse?.(reqId, undefined, e?.message || 'ZATCA delegation failed');
+      }
+    });
+    if (typeof unsubZatca === 'function') this._masterUnsubs.push(unsubZatca);
   }
 
   // ---------------------------------------------------------

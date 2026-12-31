@@ -1,17 +1,13 @@
 import React, { useEffect, useRef } from 'react';
-import { db, getCurrentBranchId } from '../../services/db';
+import { db } from '../../services/db';
 import { useNotification } from '../../contexts/NotificationContext';
-import {
-  extractInvoiceUuidFromXml,
-  generateZatcaXML,
-  resolveInvoiceUuid,
-  validateZatcaXmlMonetaryTotals,
-  ZATCA_GENESIS_PIH,
-} from '../../services/zatcaXml';
+import { resolveInvoiceZatcaSubtype, signAndReportZatcaDocument } from '../../services/zatcaXml';
+import { SyncEngine } from '../../services/syncEngine';
 
 export const ZatcaSyncService: React.FC = () => {
   const { addToast } = useNotification();
   const isSyncing = useRef(false);
+  const lastSlaAlertAt = useRef<number>(0);
 
   useEffect(() => {
     const syncPendingInvoices = async () => {
@@ -19,32 +15,29 @@ export const ZatcaSyncService: React.FC = () => {
       isSyncing.current = true;
 
       try {
-        // Fetch ZATCA config
-        const zatcaConfig = (window.electron && window.electron.zatca)
-          ? await window.electron.zatca.getConfig()
+        const hasElectron = Boolean(window.electron?.zatca);
+        const zatcaConfig = hasElectron
+          ? await window.electron!.zatca.getConfig()
           : JSON.parse(localStorage.getItem('zatca_config') || 'null');
 
-        if (!zatcaConfig || (zatcaConfig.status !== 'LIVE' && zatcaConfig.status !== 'COMPLIANCE_OBTAINED')) {
-          isSyncing.current = false;
-          return; // ZATCA not configured or active
-        }
+        const isDesktopActive =
+          hasElectron &&
+          zatcaConfig &&
+          (zatcaConfig.status === 'LIVE' || zatcaConfig.status === 'COMPLIANCE_OBTAINED');
 
-        const isLive = zatcaConfig.status === 'LIVE';
-        const activeCsid = isLive ? zatcaConfig.productionCsid : zatcaConfig.complianceCsid;
-        const activeSecret = isLive ? zatcaConfig.productionSecret : zatcaConfig.complianceSecret;
-        const env = zatcaConfig.environment || 'PRODUCTION';
+        const lanHost = SyncEngine.getHostInfo();
+        const isMobileLanPaired = !hasElectron && Boolean(lanHost.url && lanHost.pin);
 
-        if (!activeCsid || !activeSecret) {
-          isSyncing.current = false;
+        if (!isDesktopActive && !isMobileLanPaired) {
           return;
         }
 
-        // Get all pending or errored invoices that have XML stored locally.
-        // Skip brand-new PENDING invoices (< 15s old) so CheckoutModal's immediate report does not race.
         const nowMs = Date.now();
         const pendingInvoices = await db.invoices
-          .filter(inv => {
-            if (!inv.zatcaXml) return false;
+          .filter((inv) => {
+            if (inv.deletedAt || inv.type === 'order' || inv.status === 'cancelled' || inv.status === 'draft') {
+              return false;
+            }
             if (inv.zatcaStatus === 'ERROR') return true;
             if (inv.zatcaStatus === 'PENDING') {
               const ageMs = nowMs - new Date(inv.createdAt).getTime();
@@ -54,106 +47,51 @@ export const ZatcaSyncService: React.FC = () => {
           })
           .toArray();
 
+        // Check ZATCA 24-hour Simplified Invoice Reporting SLA (BR-KSA-F-04)
+        const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+        if (nowMs - lastSlaAlertAt.current >= SIX_HOURS_MS) {
+          let breachedCount = 0;
+          let approachingCount = 0;
+          for (const inv of pendingInvoices) {
+            if (resolveInvoiceZatcaSubtype(inv) !== 'simplified') continue;
+            const ageHours = (nowMs - new Date(inv.createdAt).getTime()) / (1000 * 60 * 60);
+            if (ageHours >= 24) breachedCount++;
+            else if (ageHours >= 18) approachingCount++;
+          }
+          if (breachedCount > 0) {
+            lastSlaAlertAt.current = nowMs;
+            addToast(
+              `ZATCA 24h SLA Alert: ${breachedCount} simplified invoice(s) exceed the 24-hour reporting deadline! Open ZATCA Center immediately.`,
+              'error'
+            );
+          } else if (approachingCount > 0) {
+            lastSlaAlertAt.current = nowMs;
+            addToast(
+              `ZATCA 24h SLA Warning: ${approachingCount} offline simplified invoice(s) are over 18 hours old.`,
+              'warning'
+            );
+          }
+        }
+
         if (pendingInvoices.length === 0) {
-          isSyncing.current = false;
           return;
         }
 
-        const { reportInvoice } = await import('../../services/zatcaApi');
-        const savedBiz = localStorage.getItem('businessDetails');
-        const safeBusinessDetails = savedBiz
-          ? JSON.parse(savedBiz)
-          : { name: 'My Shop', address: '', phone: '', email: '' };
-        const vatNumber = (safeBusinessDetails.gstin || safeBusinessDetails.vatNo || '').trim();
+        // CRITICAL: Sort chronologically (zatcaIcv ASC, then createdAt ASC) so ZATCA always receives chain nodes in ascending order!
+        pendingInvoices.sort((a, b) => {
+          const aIcv = a.zatcaIcv ?? Number.MAX_SAFE_INTEGER;
+          const bIcv = b.zatcaIcv ?? Number.MAX_SAFE_INTEGER;
+          if (aIcv !== bIcv) return aIcv - bIcv;
+          return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+        });
 
         let successCount = 0;
-
         for (const invoice of pendingInvoices) {
           try {
-            const { id } = invoice;
-            const persistentUuid = resolveInvoiceUuid(invoice);
-            let xmlToSend = invoice.zatcaXml!;
-            let hashToSend = invoice.zatcaHash!;
-
-            // Check if stored XML has a BR-CO-15 monetary discrepancy or UUID mismatch from legacy generation
-            const monetaryCheck = validateZatcaXmlMonetaryTotals(xmlToSend);
-            const hadBrCo15Error = !monetaryCheck.valid || (invoice.zatcaError && invoice.zatcaError.includes('BR-CO-15'));
-
-            if (hadBrCo15Error && vatNumber && zatcaConfig.privateKey) {
-              const branchId = invoice.branchId || getCurrentBranchId();
-              const branch = await db.branches.get(branchId);
-              const currentPIH = invoice.zatcaPih || branch?.lastInvoiceHash || ZATCA_GENESIS_PIH;
-              const currentICV = invoice.zatcaIcv || branch?.invoiceCounter || 1;
-
-              console.log(
-                `[ZATCA UUID TRACE] [STAGE: BG_SYNC_REBUILD_XML] ` +
-                `invoiceNumber=${invoice.invoiceNumber} dbId=${id} preservingUuid=${persistentUuid} ` +
-                `reason=${monetaryCheck.errors.join('; ') || 'Previous BR-CO-15 error'}`
-              );
-
-              const rebuilt = await generateZatcaXML(
-                { ...invoice, zatcaUuid: persistentUuid },
-                { ...safeBusinessDetails, gstin: vatNumber },
-                zatcaConfig.privateKey,
-                activeCsid,
-                currentPIH,
-                currentICV
-              );
-
-              xmlToSend = rebuilt.xml;
-              hashToSend = rebuilt.hash;
-              await db.invoices.update(id, {
-                zatcaUuid: rebuilt.uuid,
-                zatcaXml: xmlToSend,
-                zatcaHash: hashToSend,
-              });
-            }
-
-            // Always use the exact UUID embedded in the XML <cbc:UUID>
-            const xmlUuid = extractInvoiceUuidFromXml(xmlToSend);
-            const requestUuid = xmlUuid || persistentUuid;
-
-            console.log(
-              `[ZATCA UUID TRACE] [STAGE: BG_SYNC_SUBMIT] ` +
-              `invoiceNumber=${invoice.invoiceNumber} dbId=${id} ` +
-              `persistedZatcaUuid=${invoice.zatcaUuid || 'N/A'} ` +
-              `xmlUuid=${xmlUuid || 'N/A'} requestUuid=${requestUuid}`
-            );
-
-            const reportResult = await reportInvoice(
-              xmlToSend,
-              hashToSend,
-              requestUuid,
-              activeCsid,
-              activeSecret,
-              env
-            );
-
-            if (reportResult.status === 'REPORTED') {
-              await db.invoices.update(id, {
-                zatcaUuid: requestUuid,
-                zatcaStatus: 'REPORTED',
-                zatcaError: undefined,
-              });
+            // `signAndReportZatcaDocument` uses the serialized branch lock and NEVER overwrites `branch.lastInvoiceHash` with older hashes
+            const res = await signAndReportZatcaDocument(invoice);
+            if (res.status === 'REPORTED' || res.status === 'CLEARED') {
               successCount++;
-
-              // Update branch hash chain only if this invoice is at or ahead of the current chain head
-              const branchId = invoice.branchId || getCurrentBranchId();
-              const branch = await db.branches.get(branchId);
-              if (branch && (!branch.lastInvoiceHash || (invoice.zatcaIcv && invoice.zatcaIcv >= (branch.invoiceCounter || 0)))) {
-                await db.branches.update(branchId, {
-                  lastInvoiceHash: hashToSend,
-                  ...(invoice.zatcaIcv && invoice.zatcaIcv > (branch.invoiceCounter || 0)
-                    ? { invoiceCounter: invoice.zatcaIcv }
-                    : {}),
-                });
-              }
-            } else {
-              await db.invoices.update(id, {
-                zatcaUuid: requestUuid,
-                zatcaStatus: 'ERROR',
-                zatcaError: JSON.stringify(reportResult),
-              });
             }
           } catch (err) {
             console.error(`Failed to sync invoice ${invoice.id}:`, err);
@@ -161,7 +99,7 @@ export const ZatcaSyncService: React.FC = () => {
         }
 
         if (successCount > 0) {
-          addToast(`Successfully synced ${successCount} offline ZATCA invoices.`, 'success');
+          addToast(`Successfully synced ${successCount} queued ZATCA tax document(s).`, 'success');
         }
       } catch (err) {
         console.error('ZatcaSyncService error:', err);
@@ -170,15 +108,11 @@ export const ZatcaSyncService: React.FC = () => {
       }
     };
 
-    // Run immediately if online
     if (navigator.onLine) {
-      syncPendingInvoices();
+      void syncPendingInvoices();
     }
 
-    // Run when coming back online
     window.addEventListener('online', syncPendingInvoices);
-
-    // Polling interval (Every 3 minutes)
     const interval = setInterval(syncPendingInvoices, 3 * 60 * 1000);
 
     return () => {
@@ -187,7 +121,7 @@ export const ZatcaSyncService: React.FC = () => {
     };
   }, [addToast]);
 
-  return null; // Headless component
+  return null;
 };
 
 export default ZatcaSyncService;

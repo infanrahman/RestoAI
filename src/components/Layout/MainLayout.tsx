@@ -22,6 +22,7 @@ const routeTitles: Record<string, string> = {
   '/qr-menu': 'QR Self-Order',
   '/hotel': 'Hotel PMS',
   '/accounting': 'Accounting',
+  '/zatca': 'ZATCA Center',
   '/hr': 'HR & Payroll',
   '/inventory': 'Menu',
   '/sales': 'Sales',
