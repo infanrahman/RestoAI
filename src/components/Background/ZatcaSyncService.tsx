@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import { db } from '../../services/db';
 import { useNotification } from '../../contexts/NotificationContext';
 import { resolveInvoiceZatcaSubtype, signAndReportZatcaDocument } from '../../services/zatcaXml';
+import { quickPayService } from '../../services/quickPayService';
 import { SyncEngine } from '../../services/syncEngine';
 
 export const ZatcaSyncService: React.FC = () => {
@@ -73,7 +74,23 @@ export const ZatcaSyncService: React.FC = () => {
           }
         }
 
-        if (pendingInvoices.length === 0) {
+        const pendingQuickPay = db.quickPaySales
+          ? await db.quickPaySales
+              .filter((qp) => {
+                if (qp.deletedAt || qp.status === 'draft' || qp.status === 'voided' || !qp.isTaxable) {
+                  return false;
+                }
+                if (qp.zatcaStatus === 'ERROR') return true;
+                if (qp.zatcaStatus === 'PENDING') {
+                  const ageMs = nowMs - new Date(qp.issuedAt || qp.createdAt).getTime();
+                  return ageMs >= 15000;
+                }
+                return false;
+              })
+              .toArray()
+          : [];
+
+        if (pendingInvoices.length === 0 && pendingQuickPay.length === 0) {
           return;
         }
 
@@ -83,6 +100,12 @@ export const ZatcaSyncService: React.FC = () => {
           const bIcv = b.zatcaIcv ?? Number.MAX_SAFE_INTEGER;
           if (aIcv !== bIcv) return aIcv - bIcv;
           return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+        });
+        pendingQuickPay.sort((a, b) => {
+          const aIcv = a.zatcaIcv ?? Number.MAX_SAFE_INTEGER;
+          const bIcv = b.zatcaIcv ?? Number.MAX_SAFE_INTEGER;
+          if (aIcv !== bIcv) return aIcv - bIcv;
+          return new Date(a.issuedAt || a.createdAt).getTime() - new Date(b.issuedAt || b.createdAt).getTime();
         });
 
         let successCount = 0;
@@ -95,6 +118,17 @@ export const ZatcaSyncService: React.FC = () => {
             }
           } catch (err) {
             console.error(`Failed to sync invoice ${invoice.id}:`, err);
+          }
+        }
+
+        for (const qp of pendingQuickPay) {
+          try {
+            const res = await quickPayService.submitToZatca(qp.id);
+            if (res.status === 'REPORTED' || res.status === 'CLEARED') {
+              successCount++;
+            }
+          } catch (err) {
+            console.error(`Failed to sync Quick Pay ${qp.id}:`, err);
           }
         }
 

@@ -23,17 +23,17 @@ interface PartyDetailsProps {
 const PartyDetails: React.FC<PartyDetailsProps> = ({ partyId, onBack }) => {
  const { t } = useTranslation();
  const { addToast } = useNotification();
- const { activeBranchId } = useAuth();
+ const { activeBranchId, activeBranch } = useAuth();
  const { exportReport, busy } = useReportExport();
  
  const party = useLiveQuery(() => 
- db.cashParties.where('id').equals(partyId).and((p: any) => !p.deletedAt && p.branchId === activeBranchId).first()
- , [partyId, activeBranchId]);
+ db.cashParties.where('id').equals(partyId).and((p: any) => !p.deletedAt && (activeBranch?.isMaster || p.branchId === activeBranchId)).first()
+ , [partyId, activeBranchId, activeBranch?.isMaster]);
  
  const entries = useLiveQuery(async () => {
- const data = await db.cashEntries.where('partyId').equals(partyId).and((e: any) => e.branchId === activeBranchId).toArray();
- return data.filter((e: any) => !e.deletedAt).sort((a: any, b: any) => a.date.getTime() - b.date.getTime());
- }, [partyId, activeBranchId]);
+ const data = await db.cashEntries.where('partyId').equals(partyId).and((e: any) => activeBranch?.isMaster || e.branchId === activeBranchId).toArray();
+ return data.filter((e: any) => !e.deletedAt).sort((a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime());
+ }, [partyId, activeBranchId, activeBranch?.isMaster]);
 
  const [isAddOpen, setIsAddOpen] = useState(false);
  const [entryType, setEntryType] = useState<'in' | 'out'>('in');

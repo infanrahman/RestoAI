@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useSettings } from '../../contexts/SettingsContext';
+import { useAuth } from '../../contexts/AuthContext';
+import { parseLocalDate } from '../../services/reports/businessOverviewService';
 import {
   messagingService,
   type DailyExecutiveSummary,
@@ -26,6 +28,7 @@ interface DailySummaryModalProps {
 
 export const DailySummaryModal: React.FC<DailySummaryModalProps> = ({ isOpen, onClose }) => {
   const { settings, formatCurrency } = useSettings();
+  const { activeBranchId, activeBranch } = useAuth();
   const businessName = (settings as any).businessName || 'BillPro Store';
   const currency = settings.currency || 'SAR';
 
@@ -42,15 +45,15 @@ export const DailySummaryModal: React.FC<DailySummaryModalProps> = ({ isOpen, on
   const loadSummary = useCallback(async () => {
     setLoading(true);
     try {
-      const targetDate = new Date(date);
-      const data = await messagingService.getDailySummary(targetDate);
+      const targetDate = parseLocalDate(date) || new Date();
+      const data = await messagingService.getDailySummary(targetDate, activeBranchId, !!activeBranch?.isMaster);
       setSummary(data);
     } catch (err) {
       console.error('Failed to compile daily summary:', err);
     } finally {
       setLoading(false);
     }
-  }, [date]);
+  }, [date, activeBranchId, activeBranch?.isMaster]);
 
   useEffect(() => {
     if (!isOpen) return;

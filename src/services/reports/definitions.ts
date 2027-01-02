@@ -9,6 +9,7 @@ import type { BillProfitRow } from '../../pages/Reports/useBillProfitData';
 import type { InventoryRow } from '../../pages/Reports/useInventoryReport';
 import type { VatReturnData } from '../../pages/Reports/useVatReturnData';
 import type { ProfitAndLossData, BalanceSheetData, TrialBalanceData } from './financialStatementsService';
+import type { BusinessOverviewMetrics } from './businessOverviewService';
 import type { ZReportData } from './zReportService';
 import type { CashierPerformanceReportData } from './cashierPerformanceService';
 
@@ -23,14 +24,27 @@ const tr = (t: TFn | undefined, key: string, fallback: string) => {
 
 export type RangeKey = 'today' | 'week' | 'month' | 'year' | 'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom' | string;
 
+const parsePeriodDate = (str?: string): Date | undefined => {
+  if (!str) return undefined;
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str.trim());
+  if (dateOnly) {
+    return new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]));
+  }
+  const d = new Date(str);
+  return isNaN(d.getTime()) ? undefined : d;
+};
+
 /** Mirrors the date-range logic used by the report data hooks (weeks start on Monday). */
 export const resolvePeriod = (range: RangeKey, startStr?: string, endStr?: string, label?: string) => {
-  const s = startStr ? new Date(startStr) : undefined;
-  const e = endStr ? new Date(endStr) : undefined;
-  const okS = s && !isNaN(s.getTime()) ? s : undefined;
-  const okE = e && !isNaN(e.getTime()) ? e : undefined;
+  const okS = parsePeriodDate(startStr);
+  const okE = parsePeriodDate(endStr);
+  if (okS && okE) {
+    const [from, to] = okS <= okE ? [startOfDay(okS), endOfDay(okE)] : [startOfDay(okE), endOfDay(okS)];
+    return { from, to, label };
+  }
   if (okS || okE) {
-    return { from: okS || (okE ? startOfDay(okE) : undefined), to: okE || (okS ? endOfDay(okS) : undefined), label };
+    const single = okS || okE!;
+    return { from: startOfDay(single), to: endOfDay(single), label };
   }
   const now = new Date();
   switch (range) {
@@ -100,13 +114,23 @@ export const buildDayBookReport = (
 // Bill-wise Profit
 // ---------------------------------------------------------------------------
 export const buildBillProfitReport = (
-  rows: BillProfitRow[], totals: { sales: number; cost: number; profit: number }, period: ReportDocument['period'], t?: TFn,
+  rows: BillProfitRow[], totals: { sales: number; cost: number; profit: number; missingCostInvoiceCount?: number; missingCostLineCount?: number; unverifiedRevenue?: number }, period: ReportDocument['period'], t?: TFn,
 ): ReportDocument => {
   const margin = totals.sales ? (totals.profit / totals.sales) * 100 : 0;
+  const missingInvoices = totals.missingCostInvoiceCount ?? rows.filter(r => r.hasMissingCost).length;
+  const unverified = totals.unverifiedRevenue ?? rows.reduce((s, r) => s + (r.unverifiedNetSales || 0), 0);
+  const notes = [
+    'Net sales are shown excluding VAT. Cost uses strictly the historical item purchase price recorded on the invoice line.',
+  ];
+  if (missingInvoices > 0) {
+    notes.push(
+      `Audit Warning: ${missingInvoices} invoice(s) representing ${unverified.toFixed(2)} in net sales do not have stored historical cost. Today's item price was not substituted.`
+    );
+  }
   return {
     title: tr(t, 'reports.bill_wise_profit', 'Bill-wise Profit Report'),
     titleAlt: 'تقرير الربح حسب الفاتورة',
-    subtitle: 'Net sales (excluding VAT) against cost of goods sold, per invoice',
+    subtitle: 'Net sales (excluding VAT) against historical cost of goods sold, per invoice',
     code: 'BPR',
     period,
     orientation: 'landscape',
@@ -116,7 +140,7 @@ export const buildBillProfitReport = (
         type: 'kpis',
         items: [
           { label: 'Net Sales (excl. VAT)', value: totals.sales },
-          { label: 'Cost of Goods Sold', value: totals.cost },
+          { label: 'Historical COGS', value: totals.cost },
           { label: 'Gross Profit', value: totals.profit, tone: 'auto' },
           { label: 'Overall Margin', value: margin, format: 'percent', tone: 'auto', hint: `${rows.length} invoices` },
         ],
@@ -127,7 +151,7 @@ export const buildBillProfitReport = (
           rows: [...rows].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()),
           columns: [
             { key: 'date', header: 'Date', value: r => r.date, format: 'datetime', width: 1.5 },
-            { key: 'inv', header: 'Invoice No.', value: r => r.invoiceNumber, width: 1.2 },
+            { key: 'inv', header: 'Invoice No.', value: r => r.hasMissingCost ? `${r.invoiceNumber} *` : r.invoiceNumber, width: 1.3 },
             { key: 'cust', header: 'Customer', value: r => r.customerName || 'Walk-in Customer', width: 2 },
             { key: 'items', header: 'Items', value: r => r.itemCount, format: 'integer', align: 'center', width: 0.6 },
             { key: 'sales', header: 'Net Sales', value: r => r.netSales, format: 'currency', total: true, width: 1.2 },
@@ -138,7 +162,7 @@ export const buildBillProfitReport = (
         },
       },
     ],
-    notes: ['Net sales are shown excluding VAT. Cost is based on the item cost price recorded at the time of sale.'],
+    notes,
     signatures: true,
   };
 };
@@ -194,6 +218,16 @@ export const buildItemPerformanceReport = (rows: InventoryRow[], period: ReportD
   const rev = rows.reduce((s, r) => s + (r.revenue || 0), 0);
   const cost = rows.reduce((s, r) => s + (r.costOfSales || 0), 0);
   const profit = rows.reduce((s, r) => s + (r.profit || 0), 0);
+  const missingItems = rows.filter(r => r.hasMissingCost);
+  const unverified = missingItems.reduce((s, r) => s + (r.unverifiedRevenue || 0), 0);
+  const notes: string[] = [
+    'Cost of Sales uses strictly the historical purchase cost stored on invoice line items.',
+  ];
+  if (missingItems.length > 0) {
+    notes.push(
+      `Audit Warning: ${missingItems.length} item(s) representing ${unverified.toFixed(2)} in net sales had line items without stored historical cost. Today's item price was not substituted.`
+    );
+  }
   return {
     title: tr(t, 'reports.item_performance', 'Item Performance & Stock Movement'),
     titleAlt: 'أداء الأصناف وحركة المخزون',
@@ -207,7 +241,7 @@ export const buildItemPerformanceReport = (rows: InventoryRow[], period: ReportD
         type: 'kpis',
         items: [
           { label: 'Revenue', value: rev },
-          { label: 'Cost of Sales', value: cost },
+          { label: 'Historical Cost of Sales', value: cost },
           { label: 'Gross Profit', value: profit, tone: 'auto' },
           { label: 'Margin', value: rev ? (profit / rev) * 100 : 0, format: 'percent', tone: 'auto' },
         ],
@@ -217,7 +251,7 @@ export const buildItemPerformanceReport = (rows: InventoryRow[], period: ReportD
         table: {
           rows: [...rows].sort((a, b) => (b.revenue || 0) - (a.revenue || 0)),
           columns: [
-            { key: 'name', header: 'Item', value: r => r.name, width: 2.6 },
+            { key: 'name', header: 'Item', value: r => r.hasMissingCost ? `${r.name} *` : r.name, width: 2.6 },
             { key: 'cat', header: 'Category', value: r => r.category || '-', width: 1.2 },
             { key: 'open', header: 'Opening', value: r => r.openingStock, format: 'quantity', width: 0.8 },
             { key: 'in', header: 'Qty In', value: r => r.qtyIn, format: 'quantity', total: true, width: 0.8 },
@@ -231,6 +265,7 @@ export const buildItemPerformanceReport = (rows: InventoryRow[], period: ReportD
         },
       },
     ],
+    notes,
     signatures: true,
   };
 };
@@ -292,18 +327,92 @@ export const buildVatReturnReport = (data: VatReturnData, period: ReportDocument
 };
 
 // ---------------------------------------------------------------------------
-// Business Overview (summary P&L)
+// Business Overview (summary P&L — powered by businessOverviewService)
 // ---------------------------------------------------------------------------
 export const buildOverviewReport = (
-  d: { totalSales: number; grossProfit: number; totalExpenses: number; netProfit: number; currentStockValue: number; salesCount?: number; salesByDate: { date: string; amount: number }[] },
+  d: Pick<
+    BusinessOverviewMetrics,
+    | 'grossSales'
+    | 'salesReturns'
+    | 'totalSales'
+    | 'outputVat'
+    | 'netSales'
+    | 'totalCOGS'
+    | 'grossProfit'
+    | 'grossMarginPct'
+    | 'totalExpenses'
+    | 'expensesByCategory'
+    | 'excludedInventoryPurchases'
+    | 'excludedInventoryPurchaseCount'
+    | 'netProfit'
+    | 'netMarginPct'
+    | 'currentStockValue'
+    | 'isHistoricalPeriod'
+    | 'salesCount'
+    | 'returnCount'
+    | 'unpaidInvoiceCount'
+    | 'unpaidAmount'
+    | 'hasMissingHistoricalCosts'
+    | 'missingCostLineCount'
+    | 'missingCostInvoiceCount'
+    | 'salesByDate'
+    | 'trendGranularity'
+  >,
   period: ReportDocument['period'], t?: TFn,
 ): ReportDocument => {
-  const cogs = d.totalSales - d.grossProfit;
-  const pct = (v: number) => (d.totalSales ? (v / d.totalSales) * 100 : 0);
+  const pctOfSales = (v: number) => (d.totalSales ? (v / d.totalSales) * 100 : 0);
+
+  const expenseLines: StatementLine[] = d.expensesByCategory.length
+    ? [
+        ...d.expensesByCategory.map(
+          cat => ({ label: cat.category, indent: 1 as const, values: [-cat.amount] })
+        ),
+        { kind: 'subtotal', label: 'Total Operating Expenses', values: [-d.totalExpenses] },
+      ]
+    : [{ label: 'Total operating expenses', indent: 1 as const, values: [-d.totalExpenses] }];
+
+  const statementLines: StatementLine[] = [
+    { kind: 'header', label: 'Revenue' },
+    { label: 'Gross sales (incl. VAT)', indent: 1, values: [d.grossSales] },
+    { label: 'Less: Sales returns (incl. VAT)', indent: 1, values: [-d.salesReturns] },
+    { label: 'Less: Output VAT collected', indent: 1, values: [-d.outputVat] },
+    { kind: 'subtotal', label: 'Net Sales (excl. VAT)', values: [d.netSales] },
+    { label: 'Less: Cost of goods sold (historical)', indent: 1, values: [-d.totalCOGS] },
+    { kind: 'subtotal', label: 'Gross Profit', values: [d.grossProfit], tone: 'auto' },
+    { kind: 'spacer', label: '' },
+    { kind: 'header', label: 'Operating Expenses' },
+    ...expenseLines,
+    { kind: 'spacer', label: '' },
+    { kind: 'total', label: 'Net Profit / (Loss)', values: [d.netProfit], tone: 'auto' },
+  ];
+
+  const notes: string[] = [
+    'Reconciliation: Net Sales = Gross Sales − Sales Returns − Output VAT; Gross Profit = Net Sales − Historical COGS; Net Profit = Gross Profit − Operating Expenses.',
+    d.isHistoricalPeriod
+      ? 'Stock Value reflects current on-hand inventory at purchase cost as of today, not historical closing stock for the selected past period.'
+      : 'Stock Value reflects current on-hand inventory valued at purchase cost as of report generation.',
+  ];
+
+  if (d.hasMissingHistoricalCosts) {
+    notes.push(
+      `Audit Warning: ${d.missingCostLineCount} sold line item(s) across ${d.missingCostInvoiceCount} invoice(s) do not have a stored historical cost. Missing costs were not invented or replaced with today's price; Gross Profit and Net Profit exclude those missing costs.`
+    );
+  }
+  if (d.excludedInventoryPurchaseCount > 0) {
+    notes.push(
+      `${d.excludedInventoryPurchaseCount} inventory/purchase expense entry(ies) totaling ${d.excludedInventoryPurchases.toFixed(2)} were excluded from Operating Expenses to avoid double-counting with COGS.`
+    );
+  }
+  if (d.unpaidInvoiceCount > 0) {
+    notes.push(
+      `Accrual Basis: Net Sales includes ${d.unpaidInvoiceCount} unpaid/partial issued invoice(s) with ${d.unpaidAmount.toFixed(2)} remaining receivable.`
+    );
+  }
+
   return {
     title: tr(t, 'reports.overview_title', 'Business Overview'),
     titleAlt: 'نظرة عامة على الأعمال',
-    subtitle: 'Summary profit & loss and daily sales trend',
+    subtitle: 'Reconciled summary profit & loss and sales trend',
     code: 'OVR',
     period,
     orientation: 'portrait',
@@ -312,10 +421,18 @@ export const buildOverviewReport = (
       {
         type: 'kpis',
         items: [
-          { label: 'Total Revenue', value: d.totalSales, hint: d.salesCount != null ? `${d.salesCount} invoices` : undefined },
-          { label: 'Gross Profit', value: d.grossProfit, tone: 'auto', hint: `Margin ${pct(d.grossProfit).toFixed(1)}%` },
-          { label: 'Net Profit', value: d.netProfit, tone: 'auto', hint: `Margin ${pct(d.netProfit).toFixed(1)}%` },
-          { label: 'Stock Value (Cost)', value: d.currentStockValue },
+          {
+            label: 'Net Sales (excl. VAT)',
+            value: d.netSales,
+            hint: `${d.salesCount} sales${d.returnCount ? ` · ${d.returnCount} returns` : ''}`,
+          },
+          { label: 'Gross Profit', value: d.grossProfit, tone: 'auto', hint: `Margin ${d.grossMarginPct.toFixed(1)}%` },
+          { label: 'Net Profit', value: d.netProfit, tone: 'auto', hint: `Margin ${d.netMarginPct.toFixed(1)}%` },
+          {
+            label: 'Current Stock Value',
+            value: d.currentStockValue,
+            hint: d.isHistoricalPeriod ? 'As of today (not historical)' : 'On-hand at cost',
+          },
         ],
       },
       {
@@ -323,32 +440,23 @@ export const buildOverviewReport = (
         statement: {
           title: 'Summary Profit & Loss Statement',
           valueHeaders: ['Amount'],
-          lines: [
-            { kind: 'header', label: 'Income' },
-            { label: 'Sales revenue', indent: 1, values: [d.totalSales] },
-            { label: 'Less: Cost of goods sold', indent: 1, values: [-cogs] },
-            { kind: 'subtotal', label: 'Gross Profit', values: [d.grossProfit], tone: 'auto' },
-            { kind: 'spacer', label: '' },
-            { kind: 'header', label: 'Operating Expenses' },
-            { label: 'Total expenses', indent: 1, values: [-d.totalExpenses] },
-            { kind: 'spacer', label: '' },
-            { kind: 'total', label: 'Net Profit / (Loss)', values: [d.netProfit], tone: 'auto' },
-          ],
+          lines: statementLines,
         },
       },
       ...(d.salesByDate.length ? [{
         type: 'table' as const,
         table: {
-          title: 'Daily Sales Trend',
+          title: d.trendGranularity === 'monthly' ? 'Monthly Sales Trend' : 'Daily Sales Trend',
           rows: d.salesByDate,
           columns: [
-            { key: 'date', header: 'Date', value: (r: { date: string }) => r.date, width: 2 },
-            { key: 'amt', header: 'Sales', value: (r: { amount: number }) => r.amount, format: 'currency' as const, total: true, width: 1.5 },
-            { key: 'share', header: 'Share of Period', value: (r: { amount: number }) => pct(r.amount), format: 'percent' as const, width: 1 },
+            { key: 'date', header: d.trendGranularity === 'monthly' ? 'Month' : 'Date', value: (r: { date: string }) => r.date, width: 2 },
+            { key: 'amt', header: 'Sales (incl. VAT)', value: (r: { amount: number }) => r.amount, format: 'currency' as const, total: true, width: 1.5 },
+            { key: 'share', header: 'Share of Period', value: (r: { amount: number }) => pctOfSales(r.amount), format: 'percent' as const, width: 1 },
           ],
         },
       }] : []),
     ],
+    notes,
     signatures: true,
   };
 };
@@ -532,10 +640,17 @@ export const buildCustomerStatementReport = (
 // Sales History (register)
 // ---------------------------------------------------------------------------
 export const buildSalesRegisterReport = (invoices: any[], period: ReportDocument['period'], filtersLabel?: string): ReportDocument => {
+  const validInvoices = invoices.filter(
+    i => !i.deletedAt && i.status !== 'cancelled' && i.status !== 'draft' && i.type !== 'order'
+  );
   const sign = (inv: any) => (inv.type === 'return' ? -1 : 1);
-  const net = invoices.reduce((s, i) => s + sign(i) * (i.grandTotal || 0), 0);
-  const vat = invoices.reduce((s, i) => s + sign(i) * (i.taxAmount ?? i.totalTax ?? i.vatAmount ?? 0), 0);
-  const returns = invoices.filter(i => i.type === 'return');
+  const salesOnly = validInvoices.filter(i => i.type !== 'return');
+  const returns = validInvoices.filter(i => i.type === 'return');
+  const grossSalesInclVat = Math.round(salesOnly.reduce((s, i) => s + (i.grandTotal || 0), 0) * 100) / 100;
+  const returnsInclVat = Math.round(returns.reduce((s, i) => s + (i.grandTotal || 0), 0) * 100) / 100;
+  const totalInclVat = Math.round((grossSalesInclVat - returnsInclVat) * 100) / 100;
+  const vat = Math.round(validInvoices.reduce((s, i) => s + sign(i) * (i.taxAmount ?? i.totalTax ?? i.vatAmount ?? 0), 0) * 100) / 100;
+  const netExclVat = Math.round((totalInclVat - vat) * 100) / 100;
   return {
     title: 'Sales Register',
     titleAlt: 'سجل المبيعات',
@@ -549,16 +664,16 @@ export const buildSalesRegisterReport = (invoices: any[], period: ReportDocument
       {
         type: 'kpis',
         items: [
-          { label: 'Invoices', value: invoices.length - returns.length, format: 'integer' },
-          { label: 'Returns', value: returns.length, format: 'integer' },
-          { label: 'VAT Collected', value: vat },
-          { label: 'Net Sales (incl. VAT)', value: net, tone: 'auto' },
+          { label: 'Gross Sales (incl. VAT)', value: grossSalesInclVat, hint: `${salesOnly.length} sales${returns.length ? ` · ${returns.length} ret (-${returnsInclVat.toFixed(2)})` : ''}` },
+          { label: 'Output VAT', value: vat },
+          { label: 'Net Sales (excl. VAT)', value: netExclVat, tone: 'auto' },
+          { label: 'Total Sales (incl. VAT)', value: totalInclVat, tone: 'auto' },
         ],
       },
       {
         type: 'table',
         table: {
-          rows: [...invoices].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()),
+          rows: [...validInvoices].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()),
           columns: [
             { key: 'date', header: 'Date', value: i => i.createdAt, format: 'datetime', width: 1.4 },
             { key: 'no', header: 'Invoice No.', value: i => i.invoiceNumber, width: 1.2 },

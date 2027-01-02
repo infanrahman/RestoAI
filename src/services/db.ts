@@ -119,6 +119,7 @@ export interface Invoice extends SyncEntity {
  allowanceTotalAmount?: number; // Document-level allowance (BT-107)
  chargeTotalAmount?: number; // Document-level charge (BT-108)
  grandTotal: number;
+ netAmount?: number; // Optional stored pre-tax net amount
  paidAmount: number; // New: Amount paid at checkout
  remainingAmount: number; // New: Balance remaining
  paymentMode: 'cash' | 'card' | 'upi' | 'credit' | 'split' | 'pay_later' | 'room_folio'; // Added split, pay_later & room_folio
@@ -197,6 +198,67 @@ export interface InvoiceItem {
  image?: string;
  kitchenStation?: 'kitchen' | 'barista' | 'grill' | 'bakery' | 'general';
  sendToKitchen?: boolean; // false = direct bill line, do not send to kitchen
+}
+
+export interface QuickPayLineItem {
+ id: string;
+ name: string;
+ quantity: number;
+ unitPrice: number;
+ taxType: 'inclusive' | 'exclusive';
+ taxRate: number;
+ taxCategory: 'S' | 'Z' | 'E' | 'O';
+ taxExemptionCode?: string;
+ taxExemptionReason?: string;
+ netAmount: number;
+ taxAmount: number;
+ total: number;
+}
+
+export interface QuickPaySubmissionAttempt {
+ timestamp: string;
+ action: 'report' | 'clear';
+ status: 'REPORTED' | 'CLEARED' | 'ERROR' | 'PENDING' | 'SKIPPED';
+ message?: string;
+}
+
+export interface QuickPaySale extends SyncEntity {
+ invoiceNumber: string; // QP-YYYYMMDD-NNNN (issued), QPCN-YYYYMMDD-NNNN (credit note), QPDRF-... (draft)
+ documentType?: 'invoice' | 'credit_note'; // Default 'invoice'
+ customerName: string;
+ customerPhone?: string;
+ customerVatNumber?: string;
+ items: QuickPayLineItem[];
+ subTotal: number; // Net sales excl. VAT
+ taxAmount: number; // Output VAT
+ grandTotal: number; // Gross total incl. VAT
+ paymentMode: 'cash' | 'card' | 'upi';
+ status: 'draft' | 'issued' | 'credited' | 'completed' | 'voided';
+ issuedAt?: Date; // Immutable issuance timestamp (once set, record can NEVER be deleted or edited)
+ originalSaleId?: string; // For 381 Credit Notes
+ originalInvoiceNumber?: string; // BT-25 BillingReference for 381 Credit Notes
+ creditReason?: string; // BR-KSA-17 InstructionNote for 381 Credit Notes
+ notes?: string;
+ cashierId?: string;
+ cashierName?: string;
+ deviceId?: string; // Originating device ID for multi-device sync audit
+ createdAt: Date;
+ // Statutory ZATCA Phase 1 & Phase 2 tracking
+ isTaxable: boolean;
+ zatcaUuid: string;
+ zatcaSubtype?: 'simplified' | 'standard';
+ zatcaIcv?: number;
+ zatcaPih?: string;
+ zatcaHash?: string;
+ zatcaXml?: string;
+ zatcaWarnings?: string;
+ zatcaStatus: 'PENDING' | 'REPORTED' | 'CLEARED' | 'ERROR' | 'NOT_APPLICABLE';
+ zatcaQrBase64?: string;
+ zatcaError?: string;
+ submissionHistory?: QuickPaySubmissionAttempt[];
+ // Audit metadata on eligible draft soft-delete
+ deletedBy?: string;
+ deleteReason?: string;
 }
 
 export interface Expense extends SyncEntity {
@@ -736,6 +798,7 @@ export class AppDatabase extends Dexie {
  employees!: Table<Employee>;
  attendance!: Table<AttendanceRecord>;
  payrolls!: Table<PayrollRecord>;
+ quickPaySales!: Table<QuickPaySale>;
 
  constructor() {
  super('MyShopDB'); // Ensuring name is consistent with what was likely used or acceptable
@@ -1098,6 +1161,11 @@ export class AppDatabase extends Dexie {
  employees: '++id, empCode, name, role, department, status, branchId',
  attendance: '++id, employeeId, dateStr, status, branchId',
  payrolls: '++id, payrollNumber, monthStr, employeeId, paymentStatus, createdAt, branchId'
+ });
+
+ // Version 29: Dedicated Independent Quick Pay Sales table (non-destructive addition)
+ this.version(29).stores({
+ quickPaySales: '++id, invoiceNumber, createdAt, paymentMode, status, zatcaStatus, branchId, [branchId+createdAt]'
  });
 
  }

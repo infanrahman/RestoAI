@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useBillProfitData, type DateRange } from './useBillProfitData';
 import { format } from 'date-fns';
 import { useSettings } from '../../contexts/SettingsContext';
-import { TrendingUp, TrendingDown, DollarSign, Calendar, FileText } from 'lucide-react';
+import { TrendingUp, TrendingDown, DollarSign, Calendar, FileText, AlertTriangle } from 'lucide-react';
 import StatsCard from '../../components/Reports/StatsCard';
 import { useReportExport } from '../../hooks/useReportExport';
 import { buildBillProfitReport, resolvePeriod } from '../../services/reports/definitions';
@@ -111,6 +111,21 @@ const BillProfitReport: React.FC = () => {
  trendType="neutral"
  />
  </div>
+
+ {/* Missing Historical Cost Warning */}
+ {!loading && totals.missingCostInvoiceCount > 0 && (
+ <div
+ role="alert"
+ className="flex items-start gap-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+ >
+ <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+ <div>
+ <span className="font-bold">Missing Historical Cost Warning: </span>
+ {totals.missingCostInvoiceCount} invoice{totals.missingCostInvoiceCount === 1 ? '' : 's'} ({totals.missingCostLineCount} line item{totals.missingCostLineCount === 1 ? '' : 's'}) representing{' '}
+ <span className="font-bold">{formatCurrency(totals.unverifiedRevenue)}</span> in net sales lack stored historical cost. Today&apos;s item cost was not substituted.
+ </div>
+ </div>
+ )}
 
  {/* Table */}
  <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">

@@ -26,6 +26,7 @@ const routeTitles: Record<string, string> = {
   '/hr': 'HR & Payroll',
   '/inventory': 'Menu',
   '/sales': 'Sales',
+  '/quick-pay': 'Quick Pay Sales',
   '/expenses': 'Expenses',
   '/purchase': 'Purchases',
   '/suppliers': 'Suppliers',

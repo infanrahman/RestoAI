@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { db } from '../../services/db';
 import { useAuth } from '../../contexts/AuthContext';
 import { startOfDay, endOfDay } from 'date-fns';
+import { classifyExpenseCategory, roundMoney } from '../../services/reports/businessOverviewService';
 
 export interface DayBookItem {
  id: string;
@@ -30,6 +31,7 @@ export const useDayBookData = (range: 'today' | 'custom', customStartStr?: strin
  const [loading, setLoading] = useState(true);
 
  useEffect(() => {
+ let cancelled = false;
  const fetchData = async () => {
  setLoading(true);
  try {
@@ -60,14 +62,6 @@ export const useDayBookData = (range: 'today' | 'custom', customStartStr?: strin
  end = endOfDay(new Date());
  }
 
- // Fetch Items for Cost Calculation
- const allItemsQuery = activeBranch?.isMaster ? db.items : db.items.where('branchId').equals(activeBranchId);
- const allItems = await (allItemsQuery as any).filter((i: any) => !i.deletedAt).toArray();
- const itemCostMap = new Map<string, number>();
- allItems.forEach((item: any) => {
- if (item.id) itemCostMap.set(item.id, item.purchasePrice || 0);
- });
-
  const dayBookItems: DayBookItem[] = [];
  let dailyGrossProfit = 0;
  let dailyExpenses = 0;
@@ -80,19 +74,20 @@ export const useDayBookData = (range: 'today' | 'custom', customStartStr?: strin
  .toArray();
 
  invoices.forEach((inv: any) => {
- if (inv.status === 'cancelled') return;
+ if (inv.status === 'cancelled' || inv.status === 'draft' || inv.type === 'order') return;
 
  const isReturn = inv.type === 'return';
  const multiplier = isReturn ? -1 : 1;
 
- // Profit Calculation
+ // Profit Calculation (historical line-item cost only)
  let invoiceCOGS = 0;
- inv.items.forEach((item: any) => {
- // Priority: Line-level stored cost, inventory current cost
- const costPrice = item.purchasePrice !== undefined 
- ? item.purchasePrice 
- : (item.cost !== undefined ? item.cost : (itemCostMap.get(item.itemId) || 0));
- invoiceCOGS += (costPrice * item.quantity);
+ (inv.items || []).forEach((item: any) => {
+ const rawCost = item.purchasePrice !== undefined && item.purchasePrice !== null
+ ? Number(item.purchasePrice)
+ : (item.cost !== undefined && item.cost !== null ? Number(item.cost) : NaN);
+ if (Number.isFinite(rawCost) && rawCost >= 0) {
+ invoiceCOGS += roundMoney(rawCost * (item.quantity || 0));
+ }
  });
 
  // Sales Revenue = GrandTotal - TaxAmount (Net Sales)
@@ -164,7 +159,9 @@ export const useDayBookData = (range: 'today' | 'custom', customStartStr?: strin
  .toArray();
 
  expenses.forEach((exp: any) => {
- dailyExpenses += exp.amount; // Add to expense total
+ if (classifyExpenseCategory(exp.category).classification === 'operating') {
+ dailyExpenses += exp.amount; // Only count operating expenses toward dailyProfit (avoid COGS double-counting)
+ }
 
  dayBookItems.push({
  id:`exp-${exp.id}`,
@@ -252,31 +249,41 @@ export const useDayBookData = (range: 'today' | 'custom', customStartStr?: strin
  });
  }
 
- dayBookItems.sort((a: any, b: any) => b.date.getTime() - a.date.getTime());
+ dayBookItems.sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
- const totalIn = dayBookItems.reduce((sum: any, item: any) => sum + item.moneyIn, 0);
- const totalOut = dayBookItems.reduce((sum: any, item: any) => sum + item.moneyOut, 0);
+ const totalIn = roundMoney(dayBookItems.reduce((sum: any, item: any) => sum + item.moneyIn, 0));
+ const totalOut = roundMoney(dayBookItems.reduce((sum: any, item: any) => sum + item.moneyOut, 0));
+ const cashInHand = roundMoney(
+ dayBookItems.reduce((sum: number, item: any) => {
+ if ((item.mode || '').toLowerCase() === 'cash') {
+ return sum + (item.moneyIn || 0) - (item.moneyOut || 0);
+ }
+ return sum;
+ }, 0)
+ );
 
  // Net Profit = Gross Profit (Sales - COGS) - Operating Expenses
- const dailyProfitSummaryValue = dailyGrossProfit - dailyExpenses;
+ const dailyProfitSummaryValue = roundMoney(dailyGrossProfit - dailyExpenses);
 
+ if (cancelled) return;
  setTransactions(dayBookItems);
  setSummary({
  totalIn,
  totalOut,
- balance: totalIn - totalOut,
+ balance: roundMoney(totalIn - totalOut),
  dailyProfit: dailyProfitSummaryValue,
- cashInHand: 0
+ cashInHand
  });
 
  } catch (error) {
  console.error("Error fetching DayBook data:", error);
  } finally {
- setLoading(false);
+ if (!cancelled) setLoading(false);
  }
  };
 
  fetchData();
+ return () => { cancelled = true; };
  }, [range, customStartStr, customEndStr, activeBranchId, activeBranch?.isMaster]);
 
  return { transactions, summary, loading };

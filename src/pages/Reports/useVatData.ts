@@ -21,6 +21,7 @@ export const useVatData = (period: VatPeriod, customStart?: Date, customEnd?: Da
  const [loading, setLoading] = useState(true);
 
  useEffect(() => {
+ let cancelled = false;
  const fetchData = async () => {
  setLoading(true);
  try {
@@ -65,18 +66,19 @@ export const useVatData = (period: VatPeriod, customStart?: Date, customEnd?: Da
  allInvoices = await db.invoices
  .where('createdAt')
  .between(queryStart, queryEnd, true, true)
- .and((inv: any) => (activeBranch?.isMaster || inv.branchId === activeBranchId) && inv.status !== 'cancelled' && inv.status !== 'draft' && !inv.deletedAt)
+ .and((inv: any) => (activeBranch?.isMaster || inv.branchId === activeBranchId) && inv.status !== 'cancelled' && inv.status !== 'draft' && inv.type !== 'order' && !inv.deletedAt)
  .toArray();
  } else {
  // Fallback (shouldn't happen)
  const invoicesQuery = activeBranch?.isMaster ? db.invoices : db.invoices.where('branchId').equals(activeBranchId);
  allInvoices = await (invoicesQuery as any)
- .filter((inv: any) => inv.status !== 'cancelled' && inv.status !== 'draft' && !inv.deletedAt)
+ .filter((inv: any) => inv.status !== 'cancelled' && inv.status !== 'draft' && inv.type !== 'order' && !inv.deletedAt)
  .toArray();
  }
+ if (cancelled) return;
 
  // Sort by date descending
- allInvoices.sort((a: any, b: any) => b.createdAt.getTime() - a.createdAt.getTime());
+ allInvoices.sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
  let groupedData: VatDataRow[] = [];
  let limit = 0;
@@ -172,8 +174,8 @@ export const useVatData = (period: VatPeriod, customStart?: Date, customEnd?: Da
  quantity: item.quantity || 0,
  taxRate: rate,
  taxType: type === 'inclusive' ? 'inclusive' : 'exclusive',
- discount: 0,
- discountType: 'fixed'
+ discount: item.discount || 0,
+ discountType: item.discountType === 'percentage' ? 'percentage' : 'fixed'
  });
  
  itemTax = totals.taxAmount;
@@ -222,11 +224,12 @@ export const useVatData = (period: VatPeriod, customStart?: Date, customEnd?: Da
  } catch (error) {
  console.error("Error fetching VAT data:", error);
  } finally {
- setLoading(false);
+ if (!cancelled) setLoading(false);
  }
  };
 
  fetchData();
+ return () => { cancelled = true; };
  }, [period, customStart, customEnd, activeBranchId, activeBranch?.isMaster]);
 
  return { data, totals, loading };

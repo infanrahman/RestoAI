@@ -41,7 +41,7 @@ export interface CashierPerformanceReportData {
 }
 
 export const cashierPerformanceService = {
-  async getPerformanceReport(startDate?: Date | string, endDate?: Date | string, branchId?: string): Promise<CashierPerformanceReportData> {
+  async getPerformanceReport(startDate?: Date | string, endDate?: Date | string, branchId?: string, isMaster = false): Promise<CashierPerformanceReportData> {
     const activeBranch = branchId || getCurrentBranchId();
     const start = startDate ? (startDate instanceof Date ? startDate : new Date(startDate)) : startOfDay(new Date());
     const end = endDate ? (endDate instanceof Date ? endDate : new Date(endDate)) : endOfDay(new Date());
@@ -49,70 +49,80 @@ export const cashierPerformanceService = {
     // 1. Get all users
     const allUsers = await db.users.filter(u => !u.deletedAt).toArray();
 
-    // 2. Get all invoices (including soft-deleted for void tracking)
-    const allInvoices = await db.invoices
-      .where('branchId')
-      .equals(activeBranch)
+    // 2. Get all invoices (including soft-deleted/cancelled for void tracking; excluding draft/order)
+    const invSource = isMaster ? db.invoices : db.invoices.where('branchId').equals(activeBranch);
+    const shiftSource = isMaster ? db.shifts : db.shifts.where('branchId').equals(activeBranch);
+
+    const allInvoices = await invSource
       .filter(inv => {
-        const d = inv.createdAt || inv.updatedAt;
+        if (inv.status === 'draft' || inv.type === 'order') return false;
+        const d = new Date(inv.createdAt || inv.updatedAt || Date.now());
         return d >= start && d <= end;
       })
       .toArray();
 
     // 3. Get all shifts in period
-    const shifts = await db.shifts
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(s => !s.deletedAt && s.openTime >= start && s.openTime <= end)
+    const shifts = await shiftSource
+      .filter(s => {
+        if (s.deletedAt) return false;
+        const open = new Date(s.openTime);
+        return open >= start && open <= end;
+      })
       .toArray();
 
-    // Build shift to username map
+    // Build shift and user lookup maps
     const shiftUserMap: Record<string, string> = {};
     shifts.forEach(s => {
       shiftUserMap[s.id] = s.username;
+    });
+    const userIdToUsername: Record<string, string> = {};
+    allUsers.forEach(u => {
+      if (u.id) userIdToUsername[u.id] = u.username;
     });
 
     const incidents: IncidentRecord[] = [];
 
     // Group invoices by user/cashier
-    // Cashier can be derived from shiftId or invoice properties
     const userInvoiceMap: Record<string, typeof allInvoices> = {};
     const userVoidMap: Record<string, typeof allInvoices> = {};
 
     allInvoices.forEach(inv => {
       let cashierUsername = '';
-      if (inv.shiftId && shiftUserMap[inv.shiftId]) {
+      if (inv.cashierName) {
+        cashierUsername = inv.cashierName;
+      } else if (inv.cashierId && userIdToUsername[inv.cashierId]) {
+        cashierUsername = userIdToUsername[inv.cashierId];
+      } else if (inv.shiftId && shiftUserMap[inv.shiftId]) {
         cashierUsername = shiftUserMap[inv.shiftId];
       } else {
-        // Fallback to match with user if available
         cashierUsername = allUsers[0]?.username || 'admin';
       }
 
-      if (inv.deletedAt) {
+      if (inv.deletedAt || inv.status === 'cancelled') {
         if (!userVoidMap[cashierUsername]) userVoidMap[cashierUsername] = [];
         userVoidMap[cashierUsername].push(inv);
 
         incidents.push({
           id: inv.id,
           type: 'void',
-          date: inv.deletedAt,
+          date: new Date(inv.deletedAt || inv.updatedAt || inv.createdAt),
           cashierName: cashierUsername,
           referenceNumber: inv.invoiceNumber || 'VOID',
           amount: inv.grandTotal || 0,
-          notes: 'Invoice voided/deleted'
+          notes: inv.status === 'cancelled' ? 'Invoice cancelled/voided' : 'Invoice voided/deleted'
         });
       } else {
         if (!userInvoiceMap[cashierUsername]) userInvoiceMap[cashierUsername] = [];
         userInvoiceMap[cashierUsername].push(inv);
 
-        // Check for high discount incident (e.g. discount > 15% or > $50)
+        // Check for high discount incident (e.g. discount > 15% or > 50)
         const disc = inv.discountAmount || 0;
         const total = inv.grandTotal || 0;
         if (disc > 50 || (total > 0 && disc / (total + disc) > 0.15)) {
           incidents.push({
             id: inv.id,
             type: 'high_discount',
-            date: inv.createdAt,
+            date: new Date(inv.createdAt),
             cashierName: cashierUsername,
             referenceNumber: inv.invoiceNumber,
             amount: disc,
@@ -125,7 +135,7 @@ export const cashierPerformanceService = {
           incidents.push({
             id: inv.id,
             type: 'refund',
-            date: inv.createdAt,
+            date: new Date(inv.createdAt),
             cashierName: cashierUsername,
             referenceNumber: inv.invoiceNumber,
             amount: total,

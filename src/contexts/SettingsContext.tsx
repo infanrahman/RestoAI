@@ -33,6 +33,7 @@ interface AppSettings {
  enableSerialTracking?: boolean; // New: Serial/IMEI tracking for electronics
  enableKds?: boolean; // Kitchen Display System module
  enableHotelPms?: boolean; // Hotel PMS module
+ enableQuickPay?: boolean; // Independent Quick Pay Sales module (isolated from normal POS/inventory)
   customOrderTypes?: {
     dine_in: { icon: string; label: string };
     parcel: { icon: string; label: string };
@@ -65,6 +66,7 @@ const defaultSettings: AppSettings = {
   enableSerialTracking: false,
   enableKds: true,
   enableHotelPms: true,
+  enableQuickPay: false,
   scannerType: 'camera',
   orderTakingMode: false,
   tables: [],

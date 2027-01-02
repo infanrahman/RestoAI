@@ -39,6 +39,7 @@ const HRManagement = lazy(() => import('./pages/HR/HRManagement'));
 const GuestSelfOrder = lazy(() => import('./pages/GuestOrder/GuestSelfOrder'));
 const QrMenuManager = lazy(() => import('./pages/GuestOrder/QrMenuManager'));
 const ZatcaCenter = lazy(() => import('./pages/Zatca/ZatcaCenter'));
+const QuickPaySales = lazy(() => import('./pages/QuickPay/QuickPaySales'));
 
 import { useLicense } from './contexts/LicenseContext';
 import { ActivationModal } from './components/Settings/LicenseComponents'; // Import modal
@@ -227,6 +228,7 @@ const AppContent = () => {
 
  <Route path="sales" element={<Sales />} />
  <Route path="sales/new" element={<NewSaleOrder />} />
+ <Route path="quick-pay" element={settings.enableQuickPay ? <QuickPaySales /> : <Navigate to="/" replace />} />
  <Route path="expenses" element={<Expenses />} />
  <Route path="purchase" element={<PurchaseOrders />} />
  <Route path="purchase/new" element={<NewPurchaseBill />} />

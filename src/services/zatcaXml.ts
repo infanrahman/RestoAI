@@ -402,12 +402,22 @@ async function resolveAuthoritativeBranchTip(branchId: string): Promise<{ counte
   let counter = branch?.invoiceCounter || 0;
   let lastHash = branch?.lastInvoiceHash || ZATCA_GENESIS_PIH;
 
-  // Verify against persisted signed invoices in this branch to prevent any stale-branch reset
-  const signedDocs = await db.invoices
-    .where('branchId')
-    .equals(branchId)
-    .filter((inv) => Boolean(inv.zatcaIcv && inv.zatcaHash))
-    .toArray();
+  // Verify against persisted signed invoices & Quick Pay sales in this branch to prevent any stale-branch reset
+  const [signedInvoices, signedQuickPay] = await Promise.all([
+    db.invoices
+      .where('branchId')
+      .equals(branchId)
+      .filter((inv) => Boolean(inv.zatcaIcv && inv.zatcaHash))
+      .toArray(),
+    db.quickPaySales
+      ? db.quickPaySales
+          .where('branchId')
+          .equals(branchId)
+          .filter((qp) => Boolean(qp.zatcaIcv && qp.zatcaHash))
+          .toArray()
+      : Promise.resolve([]),
+  ]);
+  const signedDocs: Array<{ zatcaIcv?: number; zatcaHash?: string }> = [...signedInvoices, ...signedQuickPay];
 
   if (signedDocs.length > 0) {
     let tipDoc = signedDocs[0];
@@ -520,7 +530,8 @@ async function delegateZatcaViaMasterLan(invoice: Invoice): Promise<ZatcaSubmiss
  * or reuses its already-persisted valid signed XML if already chained.
  */
 export const ensureZatcaDocumentSigned = async (
-  invoiceInput: Invoice
+  invoiceInput: Invoice,
+  options?: { targetTable?: 'invoices' | 'quickPaySales' }
 ): Promise<
   | {
       ok: true;
@@ -576,8 +587,21 @@ export const ensureZatcaDocumentSigned = async (
     return { ok: false, status: 'SKIPPED', reason: 'Active CSID/Secret missing' };
   }
 
+  const targetTable = options?.targetTable || 'invoices';
+  const docTable = targetTable === 'quickPaySales' ? db.quickPaySales : db.invoices;
+
   return await withBranchZatcaLock(activeBranchId, async () => {
-    const freshInvoice = (await db.invoices.get(invoiceInput.id)) || invoiceInput;
+    const existingRow = await (docTable as any).get(invoiceInput.id);
+    const freshInvoice: Invoice = targetTable === 'quickPaySales'
+      ? {
+          ...invoiceInput,
+          zatcaUuid: existingRow?.zatcaUuid || invoiceInput.zatcaUuid,
+          zatcaIcv: existingRow?.zatcaIcv ?? invoiceInput.zatcaIcv,
+          zatcaPih: existingRow?.zatcaPih ?? invoiceInput.zatcaPih,
+          zatcaHash: existingRow?.zatcaHash ?? invoiceInput.zatcaHash,
+          zatcaXml: existingRow?.zatcaXml ?? invoiceInput.zatcaXml,
+        }
+      : (existingRow || invoiceInput);
     const subtype = resolveInvoiceZatcaSubtype(freshInvoice);
     const persistentUuid = resolveInvoiceUuid(freshInvoice);
 
@@ -590,13 +614,15 @@ export const ensureZatcaDocumentSigned = async (
     ) {
       const check = validateZatcaXmlMonetaryTotals(freshInvoice.zatcaXml);
       // Only rebuild an already-chained invoice if it is the VERY TIP of the branch chain (no next invoice references its hash)
-      const hasSuccessor =
-        !check.valid &&
-        (await db.invoices
-          .where('branchId')
-          .equals(activeBranchId)
-          .filter((d) => (d.zatcaIcv || 0) > (freshInvoice.zatcaIcv || 0))
-          .count()) > 0;
+      const [invSucc, qpSucc] = await Promise.all([
+        !check.valid
+          ? db.invoices.where('branchId').equals(activeBranchId).filter((d) => (d.zatcaIcv || 0) > (freshInvoice.zatcaIcv || 0)).count()
+          : Promise.resolve(0),
+        !check.valid && db.quickPaySales
+          ? db.quickPaySales.where('branchId').equals(activeBranchId).filter((d) => (d.zatcaIcv || 0) > (freshInvoice.zatcaIcv || 0)).count()
+          : Promise.resolve(0),
+      ]);
+      const hasSuccessor = !check.valid && invSucc + qpSucc > 0;
 
       if (check.valid || hasSuccessor) {
         return {
@@ -635,8 +661,8 @@ export const ensureZatcaDocumentSigned = async (
       assignedICV
     );
 
-    await db.transaction('rw', [db.invoices, db.branches], async () => {
-      await db.invoices.update(freshInvoice.id, {
+    await db.transaction('rw', [docTable as any, db.branches], async () => {
+      await (docTable as any).update(freshInvoice.id, {
         zatcaUuid: signed.uuid,
         zatcaXml: signed.xml,
         zatcaHash: signed.hash,
@@ -644,6 +670,8 @@ export const ensureZatcaDocumentSigned = async (
         zatcaPih: assignedPIH,
         zatcaSubtype: subtype,
         zatcaStatus: 'PENDING',
+        ...(targetTable === 'quickPaySales' && signed.qr ? { zatcaQrBase64: signed.qr } : {}),
+        updatedAt: new Date(),
       });
 
       if (isNewChainEntry || assignedICV >= tip.counter) {
@@ -675,20 +703,53 @@ export const ensureZatcaDocumentSigned = async (
  * maintaining an atomic serialized per-branch ICV/PIH hash chain (or delegating over LAN on mobile).
  */
 export const signAndReportZatcaDocument = async (
-  invoice: Invoice
+  invoice: Invoice,
+  options?: { targetTable?: 'invoices' | 'quickPaySales' }
 ): Promise<ZatcaSubmissionOutcome> => {
   if (!invoice.id || invoice.type === 'order') return { status: 'SKIPPED' };
 
+  const targetTable = options?.targetTable || 'invoices';
+  const docTable = targetTable === 'quickPaySales' ? db.quickPaySales : db.invoices;
+
   try {
-    const signedStep = await ensureZatcaDocumentSigned(invoice);
+    // Prevent duplicate submission of already REPORTED / CLEARED documents
+    const currentDoc = await (docTable as any).get(invoice.id);
+    if (currentDoc?.zatcaStatus === 'REPORTED' || currentDoc?.zatcaStatus === 'CLEARED') {
+      return {
+        status: currentDoc.zatcaStatus,
+        xml: currentDoc.zatcaXml,
+        hash: currentDoc.zatcaHash,
+        qr: currentDoc.zatcaQrBase64 || (currentDoc.zatcaXml ? extractQrFromSignedXml(currentDoc.zatcaXml) : undefined),
+        uuid: currentDoc.zatcaUuid,
+        icv: currentDoc.zatcaIcv,
+      };
+    }
+
+    const signedStep = await ensureZatcaDocumentSigned(invoice, { targetTable });
     if (!signedStep.ok) {
-      if (signedStep.status === 'DELEGATE_LAN') {
+      if (signedStep.status === 'DELEGATE_LAN' && targetTable === 'invoices') {
         return await delegateZatcaViaMasterLan(invoice);
       }
       return { status: 'SKIPPED', error: signedStep.reason };
     }
 
     const { xml, hash, qr, uuid, icv, subtype, activeCsid, activeSecret, env } = signedStep;
+
+    const appendHistory = (
+      action: 'report' | 'clear',
+      status: 'REPORTED' | 'CLEARED' | 'ERROR' | 'PENDING',
+      message?: string
+    ) => {
+      if (targetTable !== 'quickPaySales') return {};
+      const prev = Array.isArray(currentDoc?.submissionHistory) ? currentDoc.submissionHistory : [];
+      return {
+        submissionHistory: [
+          ...prev,
+          { timestamp: new Date().toISOString(), action, status, message },
+        ],
+        updatedAt: new Date(),
+      };
+    };
 
     if (subtype === 'standard') {
       const { clearInvoice } = await import('./zatcaApi');
@@ -700,7 +761,7 @@ export const signAndReportZatcaDocument = async (
       if (clearResult.status === 'CLEARED') {
         const finalClearedXml = clearResult.clearedXml || xml;
         const clearedQr = extractQrFromSignedXml(finalClearedXml) || qr;
-        await db.invoices.update(invoice.id, {
+        await (docTable as any).update(invoice.id, {
           zatcaUuid: uuid,
           zatcaXml: finalClearedXml,
           zatcaHash: hash,
@@ -708,6 +769,8 @@ export const signAndReportZatcaDocument = async (
           zatcaStatus: 'CLEARED',
           zatcaWarnings: warningsJson,
           zatcaError: undefined,
+          ...(targetTable === 'quickPaySales' && clearedQr ? { zatcaQrBase64: clearedQr } : {}),
+          ...appendHistory('clear', 'CLEARED', warningsJson),
         });
         return {
           status: 'CLEARED',
@@ -720,7 +783,7 @@ export const signAndReportZatcaDocument = async (
         };
       } else {
         const errStr = JSON.stringify(clearResult.validationResults || clearResult);
-        await db.invoices.update(invoice.id, {
+        await (docTable as any).update(invoice.id, {
           zatcaUuid: uuid,
           zatcaXml: xml,
           zatcaHash: hash,
@@ -728,6 +791,7 @@ export const signAndReportZatcaDocument = async (
           zatcaStatus: 'ERROR',
           zatcaWarnings: warningsJson,
           zatcaError: errStr,
+          ...appendHistory('clear', 'ERROR', errStr),
         });
         return { status: 'ERROR', xml, hash, qr, uuid, icv, warnings: warningList, error: errStr };
       }
@@ -740,7 +804,7 @@ export const signAndReportZatcaDocument = async (
     const warningsJson = Array.isArray(warningList) && warningList.length > 0 ? JSON.stringify(warningList) : undefined;
 
     if (reportResult.status === 'REPORTED') {
-      await db.invoices.update(invoice.id, {
+      await (docTable as any).update(invoice.id, {
         zatcaUuid: uuid,
         zatcaXml: xml,
         zatcaHash: hash,
@@ -748,11 +812,13 @@ export const signAndReportZatcaDocument = async (
         zatcaStatus: 'REPORTED',
         zatcaWarnings: warningsJson,
         zatcaError: undefined,
+        ...(targetTable === 'quickPaySales' && qr ? { zatcaQrBase64: qr } : {}),
+        ...appendHistory('report', 'REPORTED', warningsJson),
       });
       return { status: 'REPORTED', xml, hash, qr, uuid, icv, warnings: warningList };
     } else {
       const errStr = JSON.stringify(reportResult);
-      await db.invoices.update(invoice.id, {
+      await (docTable as any).update(invoice.id, {
         zatcaUuid: uuid,
         zatcaXml: xml,
         zatcaHash: hash,
@@ -760,6 +826,7 @@ export const signAndReportZatcaDocument = async (
         zatcaStatus: 'ERROR',
         zatcaWarnings: warningsJson,
         zatcaError: errStr,
+        ...appendHistory('report', 'ERROR', errStr),
       });
       return { status: 'ERROR', xml, hash, qr, uuid, icv, warnings: warningList, error: errStr };
     }

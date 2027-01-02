@@ -22,7 +22,8 @@ import {
  Scale,
  UserCheck,
  QrCode,
- ShieldCheck
+ ShieldCheck,
+ Zap
 } from 'lucide-react';
 import { useSettings } from '../../contexts/SettingsContext';
 import { useMode } from '../../contexts/ModeContext';
@@ -51,6 +52,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen = true, onClose = () => {} }) 
  { to: '/qr-menu', icon: QrCode, label: t('sidebar.qr_menu', { defaultValue: 'QR Self-Order' }), permission: null },
  { to: '/hotel', icon: BedDouble, label: t('sidebar.hotel', { defaultValue: 'Hotel PMS' }), permission: null },
  { to: '/sales', icon: TrendingUp, label: t('sidebar.sales', { defaultValue: 'Sales' }), permission: 'sales_view', exactTab: 'invoice' },
+ { to: '/quick-pay', icon: Zap, label: t('sidebar.quick_pay', { defaultValue: 'Quick Pay' }), permission: null },
  { to: '/sales?tab=order', icon: ClipboardList, label: t('sidebar.orders', { defaultValue: 'Orders' }), permission: 'sales_view', exactTab: 'order' },
  { to: '/customers', icon: Users, label: t('sidebar.customers', { defaultValue: 'Customers' }), permission: 'customers_view' },
  { to: '/inventory', icon: Package, label: t('sidebar.menu', { defaultValue: 'Menu' }), permission: 'inventory_view' },
@@ -71,6 +73,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen = true, onClose = () => {} }) 
  if (link.to === '/kds' && (settings.enableKds === false || isDevice)) return false;
  if (link.to === '/zatca' && isDevice) return false;
  if (link.to === '/hotel' && settings.enableHotelPms === false) return false;
+ if (link.to === '/quick-pay' && !settings.enableQuickPay) return false;
  // Device in Waiter mode: only order taking, orders and sync setup.
  // Device in POS mode: same links as the PC (filtered by the user permissions below).
  if (isDevice && appMode !== 'pos') {
@@ -105,7 +108,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen = true, onClose = () => {} }) 
  // Sidebar links grouped into labelled sections.
  const sectionGroups = [
    { id: 'operations', title: t('sidebar.section_operations', { defaultValue: 'Operations' }), routes: ['/pos', '/kds', '/qr-menu', '/hotel'] },
-   { id: 'sales', title: t('sidebar.section_sales', { defaultValue: 'Sales & Customers' }), routes: ['/sales', '/sales?tab=order', '/customers'] },
+   { id: 'sales', title: t('sidebar.section_sales', { defaultValue: 'Sales & Customers' }), routes: ['/sales', '/quick-pay', '/sales?tab=order', '/customers'] },
    { id: 'inventory', title: t('sidebar.section_inventory', { defaultValue: 'Inventory & Purchase' }), routes: ['/inventory', '/purchase', '/suppliers'] },
    { id: 'finance', title: t('sidebar.section_finance', { defaultValue: 'Finance' }), routes: ['/accounting', '/zatca', '/expenses', '/cash-book'] },
    { id: 'management', title: t('sidebar.section_management', { defaultValue: 'Management' }), routes: ['/dashboard', '/reports', '/hr', '/spreadsheet', '/settings'] },

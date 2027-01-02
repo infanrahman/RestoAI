@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useTransition, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSettings } from '../../contexts/SettingsContext';
+import { useAuth } from '../../contexts/AuthContext';
 import { useReportExport } from '../../hooks/useReportExport';
 import {
   financialStatementsService,
@@ -37,6 +38,7 @@ type DatePreset = 'today' | 'week' | 'month' | 'year' | 'custom';
 export const FinancialStatements: React.FC = () => {
   const { t } = useTranslation();
   const { formatCurrency } = useSettings();
+  const { activeBranchId, activeBranch } = useAuth();
   const { exportReport, busy: exportBusy } = useReportExport();
 
   const [activeTab, setActiveTab] = useState<Tab>('pnl');
@@ -58,10 +60,11 @@ export const FinancialStatements: React.FC = () => {
       const s = period.from;
       const e = period.to;
 
+      const isMaster = !!activeBranch?.isMaster;
       const [pnl, bs, tb] = await Promise.all([
-        financialStatementsService.getProfitAndLoss(s, e),
-        financialStatementsService.getBalanceSheet(e),
-        financialStatementsService.getTrialBalance(e),
+        financialStatementsService.getProfitAndLoss(s, e, activeBranchId, isMaster),
+        financialStatementsService.getBalanceSheet(e, activeBranchId, isMaster),
+        financialStatementsService.getTrialBalance(s, e, activeBranchId, isMaster),
       ]);
 
       startTransition(() => {
@@ -74,7 +77,7 @@ export const FinancialStatements: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [preset, startDate, endDate]);
+  }, [preset, startDate, endDate, activeBranchId, activeBranch?.isMaster]);
 
   useEffect(() => {
     const timer = setTimeout(() => { void loadData(); }, 0);

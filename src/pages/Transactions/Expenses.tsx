@@ -23,9 +23,9 @@ const Expenses: React.FC = () => {
  const [categoryFilter, setCategoryFilter] = useState('All');
 
  const expenses = useLiveQuery(async () => {
- const baseQuery = activeBranch?.isMaster ? db.expenses.reverse() : db.expenses.where('branchId').equals(activeBranchId).reverse();
- const data = await baseQuery.sortBy('date');
- return data.filter((e: any) => !e.deletedAt);
+ const baseQuery = activeBranch?.isMaster ? db.expenses : db.expenses.where('branchId').equals(activeBranchId);
+ const data = await baseQuery.filter((e: any) => !e.deletedAt).toArray();
+ return data.sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime());
  }, [activeBranchId, activeBranch?.isMaster]);
 
  const filteredExpenses = useMemo(() => {

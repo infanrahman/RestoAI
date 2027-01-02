@@ -313,6 +313,21 @@ const GeneralTab: React.FC = () => {
  </label>
  </FormRow>
 
+ <FormRow
+ label={t('settings.general.enable_quick_pay', { defaultValue: 'Independent Quick Pay Sales' })}
+ description={t('settings.general.enable_quick_pay_desc', { defaultValue: 'Standalone manual sales & services isolated from normal POS Sales Register and Inventory stock. Taxable entries still follow VAT/ZATCA rules.' })}
+ >
+ <label className="relative inline-flex items-center cursor-pointer">
+ <input
+ type="checkbox"
+ checked={!!settings.enableQuickPay}
+ onChange={(e) => updateSettings({ enableQuickPay: e.target.checked })}
+ className="sr-only peer"
+ />
+ <div className="w-14 h-7 bg-slate-200 peer-focus:outline-none rounded-full peer dark:bg-slate-800 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[4px] after:left-[4px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 dark:border-slate-600 peer-checked:bg-slate-900 dark:peer-checked:bg-white"></div>
+ </label>
+ </FormRow>
+
  <FormRow 
  label={t('settings.general.reports_group', 'Reports & Exporting')} 
  description={t('settings.general.reports_desc', 'Configure active reporting modules and export formats')}

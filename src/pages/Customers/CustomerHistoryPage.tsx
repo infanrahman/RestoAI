@@ -59,8 +59,16 @@ const CustomerHistoryPage: React.FC = () => {
       }
       setCustomer(data);
       const [fetchedInvoices, fetchedPayments] = await Promise.all([
-        db.invoices.where('customerId').equals(id).toArray(),
-        db.customerPayments.where('customerId').equals(id).toArray()
+        db.invoices
+          .where('customerId')
+          .equals(id)
+          .filter((inv: any) => !inv.deletedAt && inv.status !== 'cancelled' && inv.status !== 'draft' && inv.type !== 'order')
+          .toArray(),
+        db.customerPayments
+          .where('customerId')
+          .equals(id)
+          .filter((p: any) => !p.deletedAt)
+          .toArray()
       ]);
       fetchedInvoices.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
       fetchedPayments.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());

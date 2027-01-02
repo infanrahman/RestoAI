@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSettings } from '../../contexts/SettingsContext';
+import { useAuth } from '../../contexts/AuthContext';
 import { useReportExport } from '../../hooks/useReportExport';
 import {
   cashierPerformanceService,
@@ -31,6 +32,7 @@ type DatePreset = 'today' | 'week' | 'month' | 'year' | 'custom';
 export const CashierPerformance: React.FC = () => {
   const { t } = useTranslation();
   const { formatCurrency } = useSettings();
+  const { activeBranchId, activeBranch } = useAuth();
   const { exportReport, busy: exportBusy } = useReportExport();
 
   const [preset, setPreset] = useState<DatePreset>('month');
@@ -46,14 +48,19 @@ export const CashierPerformance: React.FC = () => {
     setLoading(true);
     try {
       const period = resolvePeriod(preset, startDate, endDate);
-      const res = await cashierPerformanceService.getPerformanceReport(period.from, period.to);
+      const res = await cashierPerformanceService.getPerformanceReport(
+        period.from,
+        period.to,
+        activeBranchId,
+        !!activeBranch?.isMaster
+      );
       setData(res);
     } catch (err) {
       console.error('Failed to load cashier performance report:', err);
     } finally {
       setLoading(false);
     }
-  }, [preset, startDate, endDate]);
+  }, [preset, startDate, endDate, activeBranchId, activeBranch?.isMaster]);
 
   useEffect(() => {
     const timer = setTimeout(() => { void loadData(); }, 0);

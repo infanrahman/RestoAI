@@ -50,6 +50,7 @@ export const useOutdoorReportData = (range: OutdoorDateRange, customStartStr?: s
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let cancelled = false;
     const fetchData = async () => {
       setLoading(true);
       const now = new Date();
@@ -89,10 +90,11 @@ export const useOutdoorReportData = (range: OutdoorDateRange, customStartStr?: s
           .toArray();
 
         const outdoor = invoices.filter((inv: any) => {
-          if (inv.status === 'cancelled') return false;
+          if (inv.status === 'cancelled' || inv.status === 'draft') return false;
           if (inv.type === 'return') return false;
           return isOutdoorZone(resolveInvoiceZone(inv));
         });
+        if (cancelled) return;
 
         const mapped: OutdoorOrderRow[] = outdoor
           .map((inv: any) => ({
@@ -132,13 +134,14 @@ export const useOutdoorReportData = (range: OutdoorDateRange, customStartStr?: s
         });
       } catch (e) {
         console.error('Outdoor report error:', e);
-        setRows([]);
+        if (!cancelled) setRows([]);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
     fetchData();
+    return () => { cancelled = true; };
   }, [range, customStartStr, customEndStr, activeBranchId, activeBranch?.isMaster]);
 
   return { rows, summary, loading };

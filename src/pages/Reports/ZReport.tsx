@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSettings } from '../../contexts/SettingsContext';
+import { useAuth } from '../../contexts/AuthContext';
 import { useReportExport } from '../../hooks/useReportExport';
 import { zReportService, type ZReportData } from '../../services/reports/zReportService';
 import { buildZReport } from '../../services/reports/definitions';
@@ -23,6 +24,7 @@ import StatsCard from '../../components/Reports/StatsCard';
 export const ZReport: React.FC = () => {
   const { t } = useTranslation();
   const { formatCurrency } = useSettings();
+  const { activeBranchId, activeBranch } = useAuth();
   const { exportReport, busy: exportBusy } = useReportExport();
 
   const [shifts, setShifts] = useState<Shift[]>([]);
@@ -30,38 +32,47 @@ export const ZReport: React.FC = () => {
   const [zData, setZData] = useState<ZReportData | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // Load shifts list
+  // Load shifts list (branch-aware)
   useEffect(() => {
+    let cancelled = false;
     const fetchShifts = async () => {
       try {
-        const list = await zReportService.getShiftsList(40);
+        const list = await zReportService.getShiftsList(40, activeBranchId, !!activeBranch?.isMaster);
+        if (cancelled) return;
         setShifts(list);
         if (list.length > 0) {
           setSelectedShiftId(list[0].id);
+        } else {
+          setSelectedShiftId('');
+          setZData(null);
+          setLoading(false);
         }
       } catch (err) {
         console.error('Failed to load shifts:', err);
       }
     };
     fetchShifts();
-  }, []);
+    return () => { cancelled = true; };
+  }, [activeBranchId, activeBranch?.isMaster]);
 
   // Load Z-Report for selected shift
   useEffect(() => {
     if (!selectedShiftId) return;
+    let cancelled = false;
     const fetchReport = async () => {
       setLoading(true);
       try {
-        const data = await zReportService.generateZReport(selectedShiftId);
-        setZData(data);
+        const data = await zReportService.generateZReport(selectedShiftId, activeBranchId, !!activeBranch?.isMaster);
+        if (!cancelled) setZData(data);
       } catch (err) {
         console.error('Failed to load Z report data:', err);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
     fetchReport();
-  }, [selectedShiftId]);
+    return () => { cancelled = true; };
+  }, [selectedShiftId, activeBranchId, activeBranch?.isMaster]);
 
   const handleExport = async (format: ExportFormat) => {
     if (!zData) return;

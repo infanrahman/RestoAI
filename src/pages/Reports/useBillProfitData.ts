@@ -1,164 +1,188 @@
 import { useState, useEffect } from 'react';
-import { db } from '../../services/db';
-import { startOfDay, endOfDay, startOfWeek, endOfWeek, startOfMonth, endOfMonth, startOfYear, endOfYear } from 'date-fns';
+import { db, type Invoice } from '../../services/db';
 import { useAuth } from '../../contexts/AuthContext';
+import {
+  resolveOverviewDateBounds,
+  roundMoney,
+  type OverviewDateRange,
+} from '../../services/reports/businessOverviewService';
 
-
-export type DateRange = 'today' | 'week' | 'month' | 'year' | 'custom';
+export type DateRange = OverviewDateRange;
 
 export interface BillProfitRow {
- id: string;
- invoiceNumber: string;
- date: Date;
- customerName: string;
- itemCount: number;
- netSales: number; // Excl Tax
- costAmount: number;
- profit: number;
- marginPercent: number;
+  id: string;
+  invoiceNumber: string;
+  date: Date;
+  customerName: string;
+  itemCount: number;
+  netSales: number; // Excl Tax
+  costAmount: number;
+  profit: number;
+  marginPercent: number;
+  hasMissingCost: boolean;
+  missingCostItemCount: number;
+  unverifiedNetSales: number;
 }
 
-export const useBillProfitData = (range: DateRange, customStartStr?: string, customEndStr?: string) => {
- const { activeBranchId, activeBranch } = useAuth();
- const [data, setData] = useState<BillProfitRow[]>([]);
- const [loading, setLoading] = useState(true);
- const [totals, setTotals] = useState({
- sales: 0,
- cost: 0,
- profit: 0
- });
+export interface BillProfitTotals {
+  sales: number;
+  cost: number;
+  profit: number;
+  missingCostInvoiceCount: number;
+  missingCostLineCount: number;
+  unverifiedRevenue: number;
+}
 
- useEffect(() => {
- const fetchData = async () => {
- setLoading(true);
- const now = new Date();
- let start: Date = startOfDay(now);
- let end: Date = endOfDay(now);
+/**
+ * Pure calculation for Bill-wise Profit using strictly historical line-item costs.
+ * Never substitutes today's product purchasePrice; flags missing historical costs explicitly.
+ */
+export const calculateBillProfit = (
+  invoices: Partial<Invoice>[]
+): { rows: BillProfitRow[]; totals: BillProfitTotals } => {
+  const validInvoices = invoices.filter(
+    inv => !inv.deletedAt && inv.status !== 'cancelled' && inv.status !== 'draft' && inv.type !== 'order'
+  );
 
- const customStart = customStartStr ? new Date(customStartStr) : undefined;
- const customEnd = customEndStr ? new Date(customEndStr) : undefined;
+  let totalSales = 0;
+  let totalCost = 0;
+  let totalProfit = 0;
+  let missingCostInvoiceCount = 0;
+  let missingCostLineCount = 0;
+  let unverifiedRevenue = 0;
 
- // Safely parse custom dates
- const safeCustomStart = customStart && !isNaN(customStart.getTime()) ? customStart : undefined;
- const safeCustomEnd = customEnd && !isNaN(customEnd.getTime()) ? customEnd : undefined;
+  const rows: BillProfitRow[] = validInvoices.map(inv => {
+    const isReturn = inv.type === 'return';
+    const multiplier = isReturn ? -1 : 1;
 
- if (range === 'custom') {
- if (safeCustomStart && safeCustomEnd) {
- if (safeCustomStart > safeCustomEnd) {
- start = startOfDay(safeCustomEnd);
- end = endOfDay(safeCustomStart);
- } else {
- start = startOfDay(safeCustomStart);
- end = endOfDay(safeCustomEnd);
- }
- } else if (safeCustomStart) {
- start = startOfDay(safeCustomStart);
- end = endOfDay(safeCustomStart);
- } else if (safeCustomEnd) {
- start = startOfDay(safeCustomEnd);
- end = endOfDay(safeCustomEnd);
- }
- } else {
- switch (range) {
- case 'today':
- start = startOfDay(now);
- end = endOfDay(now);
- break;
- case 'week':
- start = startOfWeek(now, { weekStartsOn: 1 });
- end = endOfWeek(now, { weekStartsOn: 1 });
- break;
- case 'month':
- start = startOfMonth(now);
- end = endOfMonth(now);
- break;
- case 'year':
- start = startOfYear(now);
- end = endOfYear(now);
- break;
- }
- }
+    let invoiceCost = 0;
+    let missingCount = 0;
+    let lineUnverifiedNet = 0;
 
- try {
- // Fetch Items to get COGS
- const allItemsQuery = activeBranch?.isMaster ? db.items : db.items.where('branchId').equals(activeBranchId);
- const allItems = await (allItemsQuery as any).filter((i: any) => !i.deletedAt).toArray();
- const itemCostMap = new Map<string, number>();
- allItems.forEach((item: any) => {
- if (item.id) itemCostMap.set(item.id, item.purchasePrice || 0);
- });
+    for (const item of inv.items || []) {
+      const qty = Number(item.quantity) || 0;
+      const rawCost =
+        item.purchasePrice !== undefined && item.purchasePrice !== null
+          ? Number(item.purchasePrice)
+          : (item as any).cost !== undefined && (item as any).cost !== null
+          ? Number((item as any).cost)
+          : NaN;
 
- // Fetch Invoices
- const invoices = await db.invoices
- .where('createdAt')
- .between(start, end, true, true)
- .and((inv: any) => (activeBranch?.isMaster || inv.branchId === activeBranchId) && !inv.deletedAt)
- .toArray();
+      if (Number.isFinite(rawCost) && rawCost >= 0) {
+        invoiceCost += roundMoney(rawCost * qty);
+      } else if (qty !== 0) {
+        missingCount += 1;
+        const lineNet =
+          item.netAmount !== undefined
+            ? Number(item.netAmount) || 0
+            : (Number(item.total) || 0) - (Number(item.taxAmount) || 0);
+        lineUnverifiedNet += roundMoney(Math.abs(lineNet));
+      }
+    }
 
- const validInvoices = invoices.filter((inv: any) => inv.status !== 'cancelled' && inv.status !== 'draft');
+    const netSales = roundMoney(
+      inv.netAmount !== undefined
+        ? Number(inv.netAmount) || 0
+        : (Number(inv.grandTotal) || 0) - (Number(inv.taxAmount) || 0)
+    );
 
- let totalSales = 0;
- let totalCost = 0;
- let totalProfit = 0;
+    const finalNetSales = roundMoney(netSales * multiplier);
+    const finalCost = roundMoney(invoiceCost * multiplier);
+    const profit = roundMoney(finalNetSales - finalCost);
+    const margin = finalNetSales !== 0 ? roundMoney((profit / finalNetSales) * 100) : 0;
 
- const rows: BillProfitRow[] = validInvoices.map((inv: any) => {
- const isReturn = inv.type === 'return';
- const multiplier = isReturn ? -1 : 1;
+    totalSales += finalNetSales;
+    totalCost += finalCost;
+    totalProfit += profit;
 
- // Calculate Cost
- let invoiceCost = 0;
- inv.items.forEach((item: any) => {
- // Priority: 1. Item-level stored cost, 2. Item-level defined cost, 3. Inventory current cost
- const cost = item.purchasePrice !== undefined 
- ? item.purchasePrice 
- : (item.cost !== undefined ? item.cost : (itemCostMap.get(item.itemId) || 0));
- invoiceCost += (cost * item.quantity);
- });
+    const hasMissingCost = missingCount > 0;
+    const invoiceUnverified = hasMissingCost
+      ? roundMoney(lineUnverifiedNet > 0 ? lineUnverifiedNet : Math.abs(finalNetSales))
+      : 0;
 
- // Net Sales = GrandTotal - TaxAmount (Always accurate regardless of inclusive/exclusive)
- // Priority: 1. Stored netAmount 2. Calculated fallback
- const netSales = inv.netAmount !== undefined ? inv.netAmount : (inv.grandTotal - (inv.taxAmount || 0));
+    if (hasMissingCost) {
+      missingCostInvoiceCount += 1;
+      missingCostLineCount += missingCount;
+      unverifiedRevenue += invoiceUnverified;
+    }
 
- const profit = (netSales - invoiceCost) * multiplier;
- const finalNetSales = netSales * multiplier;
- const finalCost = invoiceCost * multiplier;
+    return {
+      id: inv.id || inv.invoiceNumber || '',
+      invoiceNumber: inv.invoiceNumber || '-',
+      date: inv.createdAt instanceof Date ? inv.createdAt : new Date(inv.createdAt || Date.now()),
+      customerName: inv.customerName || 'Walk-in Customer',
+      itemCount: (inv.items || []).length,
+      netSales: finalNetSales,
+      costAmount: finalCost,
+      profit,
+      marginPercent: margin,
+      hasMissingCost,
+      missingCostItemCount: missingCount,
+      unverifiedNetSales: invoiceUnverified,
+    };
+  });
 
- // Margin
- const margin = finalNetSales !== 0 ? (profit / finalNetSales) * 100 : 0;
+  return {
+    rows,
+    totals: {
+      sales: roundMoney(totalSales),
+      cost: roundMoney(totalCost),
+      profit: roundMoney(totalProfit),
+      missingCostInvoiceCount,
+      missingCostLineCount,
+      unverifiedRevenue: roundMoney(unverifiedRevenue),
+    },
+  };
+};
 
- totalSales += finalNetSales;
- totalCost += finalCost;
- totalProfit += profit;
+export const useBillProfitData = (
+  range: DateRange,
+  customStartStr?: string,
+  customEndStr?: string
+) => {
+  const { activeBranchId, activeBranch } = useAuth();
+  const [data, setData] = useState<BillProfitRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [totals, setTotals] = useState<BillProfitTotals>({
+    sales: 0,
+    cost: 0,
+    profit: 0,
+    missingCostInvoiceCount: 0,
+    missingCostLineCount: 0,
+    unverifiedRevenue: 0,
+  });
 
- return {
- id: inv.id!,
- invoiceNumber: inv.invoiceNumber,
- date: inv.createdAt,
- customerName: inv.customerName,
- itemCount: inv.items.length,
- netSales: finalNetSales,
- costAmount: finalCost,
- profit: profit,
- marginPercent: margin
- };
- });
+  useEffect(() => {
+    let cancelled = false;
+    const fetchData = async () => {
+      setLoading(true);
+      const { start, end } = resolveOverviewDateBounds(range, customStartStr, customEndStr);
 
- setData(rows);
- setTotals({
- sales: totalSales,
- cost: totalCost,
- profit: totalProfit
- });
+      try {
+        const isMaster = !!activeBranch?.isMaster;
+        const invoices = await db.invoices
+          .where('createdAt')
+          .between(start, end, true, true)
+          .and((inv: any) => (isMaster || inv.branchId === activeBranchId) && !inv.deletedAt)
+          .toArray();
 
- } catch (error) {
- console.error("Error fetching bill profit data:", error);
- } finally {
- setLoading(false);
- }
- };
+        if (cancelled) return;
 
- fetchData();
- }, [range, customStartStr, customEndStr, activeBranchId, activeBranch?.isMaster]);
+        const result = calculateBillProfit(invoices);
+        setData(result.rows);
+        setTotals(result.totals);
+      } catch (error) {
+        console.error('Error fetching bill profit data:', error);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
 
- return { data, loading, totals };
+    fetchData();
+    return () => {
+      cancelled = true;
+    };
+  }, [range, customStartStr, customEndStr, activeBranchId, activeBranch?.isMaster]);
+
+  return { data, loading, totals };
 };

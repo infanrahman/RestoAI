@@ -1,5 +1,6 @@
 import { db, getCurrentBranchId } from '../db';
 import { startOfDay, endOfDay, startOfYear } from 'date-fns';
+import { classifyExpenseCategory, roundMoney } from './businessOverviewService';
 
 export interface ProfitAndLossData {
   grossSales: number;
@@ -64,17 +65,41 @@ export interface TrialBalanceData {
 }
 
 export const financialStatementsService = {
-  async getProfitAndLoss(startDate?: Date | string, endDate?: Date | string, branchId?: string): Promise<ProfitAndLossData> {
+  async getProfitAndLoss(startDate?: Date | string, endDate?: Date | string, branchId?: string, isMaster = false): Promise<ProfitAndLossData> {
     const activeBranch = branchId || getCurrentBranchId();
     const start = startDate ? (startDate instanceof Date ? startDate : new Date(startDate)) : startOfDay(new Date());
     const end = endDate ? (endDate instanceof Date ? endDate : new Date(endDate)) : endOfDay(new Date());
 
-    // 1. Invoices
-    const invoices = await db.invoices
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(inv => !inv.deletedAt && inv.createdAt >= start && inv.createdAt <= end)
-      .toArray();
+    // 1. Fetch Invoices, Expenses, Cash Entries in parallel
+    const invoiceSource = isMaster ? db.invoices : db.invoices.where('branchId').equals(activeBranch);
+    const expenseSource = isMaster ? db.expenses : db.expenses.where('branchId').equals(activeBranch);
+    const cashSource = isMaster ? db.cashEntries : db.cashEntries.where('branchId').equals(activeBranch);
+
+    const [invoices, expenses, cashEntries] = await Promise.all([
+      invoiceSource
+        .filter(inv => {
+          if (inv.deletedAt || inv.status === 'cancelled' || inv.status === 'draft' || inv.type === 'order') {
+            return false;
+          }
+          const created = new Date(inv.createdAt);
+          return created >= start && created <= end;
+        })
+        .toArray(),
+      expenseSource
+        .filter(exp => {
+          if (exp.deletedAt) return false;
+          const d = new Date(exp.date);
+          return d >= start && d <= end;
+        })
+        .toArray(),
+      cashSource
+        .filter(ce => {
+          if (ce.deletedAt || ce.partyId) return false;
+          const d = new Date(ce.date);
+          return d >= start && d <= end;
+        })
+        .toArray(),
+    ]);
 
     let grossSales = 0;
     let salesReturns = 0;
@@ -83,56 +108,53 @@ export const financialStatementsService = {
 
     invoices.forEach(inv => {
       const isReturn = inv.type === 'return';
-      const grandTotal = inv.grandTotal || 0;
-      const discount = inv.discountAmount || 0;
+      // Use revenue net of VAT so collected tax never inflates P&L profit
+      const netTotal = roundMoney(
+        inv.netAmount !== undefined
+          ? inv.netAmount
+          : (inv.grandTotal || 0) - (inv.taxAmount || 0)
+      );
+      const discount = roundMoney(inv.discountAmount || 0);
 
       if (isReturn) {
-        salesReturns += grandTotal;
+        salesReturns += netTotal;
       } else {
-        grossSales += grandTotal + discount;
+        grossSales += netTotal + discount;
         discountsAllowed += discount;
       }
 
-      // Calculate COGS from line items if available
+      // Historical COGS strictly from stored invoice line cost (never substitute today's item price)
       if (inv.items && Array.isArray(inv.items)) {
         inv.items.forEach(it => {
-          const unitCost = it.purchasePrice || 0;
-          const lineCost = unitCost * (it.quantity || 1);
-          if (isReturn) {
-            cogs -= lineCost;
-          } else {
-            cogs += lineCost;
+          const rawCost =
+            it.purchasePrice !== undefined && it.purchasePrice !== null
+              ? Number(it.purchasePrice)
+              : (it as any).cost !== undefined && (it as any).cost !== null
+              ? Number((it as any).cost)
+              : NaN;
+          if (Number.isFinite(rawCost) && rawCost >= 0) {
+            const lineCost = roundMoney(rawCost * (it.quantity || 0));
+            cogs += isReturn ? -lineCost : lineCost;
           }
         });
       }
     });
 
-    const netSales = Math.max(0, grossSales - salesReturns - discountsAllowed);
+    grossSales = roundMoney(grossSales);
+    salesReturns = roundMoney(salesReturns);
+    discountsAllowed = roundMoney(discountsAllowed);
+    cogs = roundMoney(cogs);
 
-    // If item-level purchase prices weren't recorded, estimate COGS using purchase orders in period
-    if (cogs <= 0) {
-      const purchases = await db.purchases
-        .where('branchId')
-        .equals(activeBranch)
-        .filter(p => !p.deletedAt && p.date >= start && p.date <= end && p.type !== 'return')
-        .toArray();
-      cogs = purchases.reduce((sum, p) => sum + (p.totalAmount || 0), 0);
-    }
+    const netSales = roundMoney(grossSales - salesReturns - discountsAllowed);
+    const grossProfit = roundMoney(netSales - cogs);
+    const grossProfitMargin = netSales !== 0 ? roundMoney((grossProfit / netSales) * 100) : 0;
 
-    const grossProfit = netSales - cogs;
-    const grossProfitMargin = netSales > 0 ? (grossProfit / netSales) * 100 : 0;
-
-    // 2. Expenses
-    const expenses = await db.expenses
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(exp => !exp.deletedAt && exp.date >= start && exp.date <= end)
-      .toArray();
-
+    // 2. Operating Expenses (exclude inventory purchase categories to avoid double-counting with COGS)
     const categoryMap: Record<string, number> = {};
     expenses.forEach(exp => {
-      const cat = exp.category || 'General & Admin';
-      categoryMap[cat] = (categoryMap[cat] || 0) + (exp.amount || 0);
+      const { normalizedCategory, classification } = classifyExpenseCategory(exp.category);
+      if (classification === 'inventory_purchase') return;
+      categoryMap[normalizedCategory] = roundMoney((categoryMap[normalizedCategory] || 0) + (exp.amount || 0));
     });
 
     const expensesByCategory = Object.entries(categoryMap).map(([category, amount]) => ({
@@ -140,25 +162,21 @@ export const financialStatementsService = {
       amount
     })).sort((a, b) => b.amount - a.amount);
 
-    const totalOperatingExpenses = expensesByCategory.reduce((sum, c) => sum + c.amount, 0);
-    const operatingIncome = grossProfit - totalOperatingExpenses;
+    const totalOperatingExpenses = roundMoney(expensesByCategory.reduce((sum, c) => sum + c.amount, 0));
+    const operatingIncome = roundMoney(grossProfit - totalOperatingExpenses);
 
     // 3. Cash Entries (Other income / expenses)
-    const cashEntries = await db.cashEntries
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(ce => !ce.deletedAt && ce.date >= start && ce.date <= end && !ce.partyId)
-      .toArray();
-
     let otherIncome = 0;
     let otherExpenses = 0;
     cashEntries.forEach(ce => {
       if (ce.type === 'in') otherIncome += ce.amount || 0;
       else otherExpenses += ce.amount || 0;
     });
+    otherIncome = roundMoney(otherIncome);
+    otherExpenses = roundMoney(otherExpenses);
 
-    const netProfit = operatingIncome + otherIncome - otherExpenses;
-    const netProfitMargin = netSales > 0 ? (netProfit / netSales) * 100 : 0;
+    const netProfit = roundMoney(operatingIncome + otherIncome - otherExpenses);
+    const netProfitMargin = netSales !== 0 ? roundMoney((netProfit / netSales) * 100) : 0;
 
     return {
       grossSales,
@@ -178,14 +196,18 @@ export const financialStatementsService = {
     };
   },
 
-  async getBalanceSheet(asOfDate?: Date | string, branchId?: string): Promise<BalanceSheetData> {
+  async getBalanceSheet(asOfDate?: Date | string, branchId?: string, isMaster = false): Promise<BalanceSheetData> {
     const activeBranch = branchId || getCurrentBranchId();
     const asOf = asOfDate ? (asOfDate instanceof Date ? asOfDate : new Date(asOfDate)) : new Date();
 
+    const itemSource = isMaster ? db.items : db.items.where('branchId').equals(activeBranch);
+    const custSource = isMaster ? db.customers : db.customers.where('branchId').equals(activeBranch);
+    const purSource = isMaster ? db.purchases : db.purchases.where('branchId').equals(activeBranch);
+    const shiftSource = isMaster ? db.shifts : db.shifts.where('branchId').equals(activeBranch);
+    const invSource = isMaster ? db.invoices : db.invoices.where('branchId').equals(activeBranch);
+
     // 1. Inventory Asset at Cost
-    const items = await db.items
-      .where('branchId')
-      .equals(activeBranch)
+    const items = await itemSource
       .filter(it => !it.deletedAt)
       .toArray();
 
@@ -196,9 +218,7 @@ export const financialStatementsService = {
     }, 0);
 
     // 2. Accounts Receivable (Customers with positive balance)
-    const customers = await db.customers
-      .where('branchId')
-      .equals(activeBranch)
+    const customers = await custSource
       .filter(c => !c.deletedAt)
       .toArray();
 
@@ -206,10 +226,8 @@ export const financialStatementsService = {
     const customerAdvance = customers.reduce((sum, c) => sum + Math.max(0, -(c.balance || 0)), 0);
 
     // 3. Accounts Payable (Suppliers / Purchases unpaid)
-    const purchases = await db.purchases
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(p => !p.deletedAt && p.date <= asOf && (p.totalAmount || 0) > (p.paidAmount || 0))
+    const purchases = await purSource
+      .filter(p => !p.deletedAt && p.status !== 'cancelled' && p.type !== 'order' && p.type !== 'return' && new Date(p.date) <= asOf && (p.totalAmount || 0) > (p.paidAmount || 0))
       .toArray();
 
     const accountsPayable = purchases.reduce((sum, p) => {
@@ -218,35 +236,27 @@ export const financialStatementsService = {
     }, 0);
 
     // 4. Cash in Hand & In Transit
-    // Aggregate all cash sales, cash entries, and float
-    const shifts = await db.shifts
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(s => !s.deletedAt && s.openTime <= asOf)
+    const shifts = await shiftSource
+      .filter(s => !s.deletedAt && new Date(s.openTime) <= asOf)
       .toArray();
 
     let cashInHand = 0;
     let bankAndTransit = 0;
 
-    const latestShift = shifts.sort((a, b) => b.openTime.getTime() - a.openTime.getTime())[0];
+    const latestShift = shifts.sort((a, b) => new Date(b.openTime).getTime() - new Date(a.openTime).getTime())[0];
     if (latestShift) {
       cashInHand = latestShift.actualCash ?? latestShift.expectedCash ?? latestShift.openingFloat ?? 0;
-      bankAndTransit = latestShift.totalCardSales + latestShift.totalUpiSales;
+      bankAndTransit = (latestShift.totalCardSales || 0) + (latestShift.totalUpiSales || 0);
     } else {
-      // Fallback calculation from invoices
-      const cashInvoices = await db.invoices
-        .where('branchId')
-        .equals(activeBranch)
-        .filter(inv => !inv.deletedAt && inv.createdAt <= asOf && inv.paymentMode === 'cash')
+      const cashInvoices = await invSource
+        .filter(inv => !inv.deletedAt && inv.status !== 'cancelled' && inv.status !== 'draft' && inv.type !== 'order' && new Date(inv.createdAt) <= asOf && inv.paymentMode === 'cash')
         .toArray();
-      cashInHand = cashInvoices.reduce((s, i) => s + (i.paidAmount || i.grandTotal || 0), 0);
+      cashInHand = cashInvoices.reduce((s, i) => s + ((i.type === 'return' ? -1 : 1) * (i.paidAmount || i.grandTotal || 0)), 0);
     }
 
     // 5. VAT Payable
-    const allInvoices = await db.invoices
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(inv => !inv.deletedAt && inv.createdAt <= asOf)
+    const allInvoices = await invSource
+      .filter(inv => !inv.deletedAt && inv.status !== 'cancelled' && inv.status !== 'draft' && inv.type !== 'order' && new Date(inv.createdAt) <= asOf)
       .toArray();
 
     const outputVat = allInvoices.reduce((sum, i) => {
@@ -254,10 +264,8 @@ export const financialStatementsService = {
       return sum + (i.type === 'return' ? -vat : vat);
     }, 0);
 
-    const allPurchases = await db.purchases
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(p => !p.deletedAt && p.date <= asOf)
+    const allPurchases = await purSource
+      .filter(p => !p.deletedAt && p.status !== 'cancelled' && p.type !== 'order' && new Date(p.date) <= asOf)
       .toArray();
 
     const inputVat = allPurchases.reduce((sum, p) => {
@@ -269,7 +277,7 @@ export const financialStatementsService = {
 
     // 6. Net Profit of the current financial year to date
     const startOfFY = startOfYear(asOf);
-    const pnl = await this.getProfitAndLoss(startOfFY, asOf, activeBranch);
+    const pnl = await this.getProfitAndLoss(startOfFY, asOf, activeBranch, isMaster);
     const currentPeriodNetProfit = pnl.netProfit;
 
     const totalCurrentAssets = cashInHand + bankAndTransit + accountsReceivable + inventoryAtCost;
@@ -317,13 +325,13 @@ export const financialStatementsService = {
     };
   },
 
-  async getTrialBalance(startDate?: Date | string, endDate?: Date | string, branchId?: string): Promise<TrialBalanceData> {
+  async getTrialBalance(startDate?: Date | string, endDate?: Date | string, branchId?: string, isMaster = false): Promise<TrialBalanceData> {
     const activeBranch = branchId || getCurrentBranchId();
     const asOf = endDate ? (endDate instanceof Date ? endDate : new Date(endDate)) : new Date();
 
     const [pnl, bs] = await Promise.all([
-      this.getProfitAndLoss(startDate, endDate, activeBranch),
-      this.getBalanceSheet(asOf, activeBranch)
+      this.getProfitAndLoss(startDate, endDate, activeBranch, isMaster),
+      this.getBalanceSheet(asOf, activeBranch, isMaster)
     ]);
 
     const items: TrialBalanceItem[] = [
@@ -371,6 +379,13 @@ export const financialStatementsService = {
         debit: 0,
         credit: bs.liabilities.vatPayable
       },
+      ...(bs.liabilities.customerAdvance > 0 ? [{
+        accountCode: '2030',
+        accountName: 'Customer Advances & Credit Balances',
+        category: 'Liability' as const,
+        debit: 0,
+        credit: bs.liabilities.customerAdvance
+      }] : []),
       // Equity (Cr)
       {
         accountCode: '3010',

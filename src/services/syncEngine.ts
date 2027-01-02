@@ -802,7 +802,7 @@ export class SyncEngine {
       'cashEntries', 'cashParties', 'categories', 'heldBills',
       'kots', 'recipes', 'stockMovements', 'roomTypes', 'rooms',
       'reservations', 'folios', 'housekeepingTasks', 'accounts',
-      'journalEntries', 'employees', 'attendance', 'payrolls'
+      'journalEntries', 'employees', 'attendance', 'payrolls', 'quickPaySales'
     ];
   }
 
@@ -820,7 +820,7 @@ export class SyncEngine {
 
     // Also include configured restaurant tables and display settings from the
     // Master PC so devices see the same floor plan, menu currency/tax and format.
-    if (window.electron) {
+    if (typeof window !== 'undefined' && window.electron) {
       try {
         const rawSettings = localStorage.getItem('appSettings');
         if (rawSettings) {
@@ -829,7 +829,7 @@ export class SyncEngine {
             changes._appTables = parsed.tables;
           }
           const shared: any = {};
-          const keys = ['currency', 'decimals', 'dateFormat', 'cafeMode', 'applyTax', 'taxRate', 'taxName', 'enableKds', 'enableHotelPms'];
+          const keys = ['currency', 'decimals', 'dateFormat', 'cafeMode', 'applyTax', 'taxRate', 'taxName', 'enableKds', 'enableHotelPms', 'enableQuickPay'];
           for (const key of keys) {
             if (parsed[key] !== undefined) shared[key] = parsed[key];
           }
@@ -885,13 +885,13 @@ export class SyncEngine {
 
   static async importChanges(changes: any): Promise<void> {
     // Display settings from the Master PC (tables, currency, tax, cafe mode).
-    if (!window.electron && changes?._appSettings && typeof changes._appSettings === 'object') {
+    if (typeof window !== 'undefined' && !window.electron && changes?._appSettings && typeof changes._appSettings === 'object') {
       try {
         const incoming = changes._appSettings;
         const rawSettings = localStorage.getItem('appSettings');
         const parsed = rawSettings ? JSON.parse(rawSettings) : {};
         let changed = false;
-        const keys = ['currency', 'decimals', 'dateFormat', 'cafeMode', 'applyTax', 'taxRate', 'taxName', 'enableKds', 'enableHotelPms', 'tables'];
+        const keys = ['currency', 'decimals', 'dateFormat', 'cafeMode', 'applyTax', 'taxRate', 'taxName', 'enableKds', 'enableHotelPms', 'enableQuickPay', 'tables'];
         for (const key of keys) {
           if (incoming[key] === undefined) continue;
           if (JSON.stringify(parsed[key]) !== JSON.stringify(incoming[key])) {
@@ -912,7 +912,7 @@ export class SyncEngine {
     }
 
     // Printed logo size and font chosen on the Master PC (devices do not print).
-    if (!window.electron && changes?._printBranding && typeof changes._printBranding === 'object') {
+    if (typeof window !== 'undefined' && !window.electron && changes?._printBranding && typeof changes._printBranding === 'object') {
       try {
         const rawPrinter = localStorage.getItem('printerConfig');
         const parsedPrinter = rawPrinter ? JSON.parse(rawPrinter) : {};
@@ -926,7 +926,7 @@ export class SyncEngine {
       }
     }
 
-    if (!window.electron && Array.isArray(changes?._appTables)) {
+    if (typeof window !== 'undefined' && !window.electron && Array.isArray(changes?._appTables)) {
       try {
         const rawSettings = localStorage.getItem('appSettings');
         const parsed = rawSettings ? JSON.parse(rawSettings) : {};
@@ -964,6 +964,39 @@ export class SyncEngine {
         for (const rawRecord of records) {
           const record = reviveDates(rawRecord);
           const existing = existingMap.get(record.id) as SyncEntity | undefined;
+
+          if (tableName === 'quickPaySales' && existing) {
+            const exQp = existing as any;
+            const inQp = record as any;
+            const exIssued = exQp.status !== 'draft' || Boolean(exQp.issuedAt);
+            const exFinalZatca = exQp.zatcaStatus === 'REPORTED' || exQp.zatcaStatus === 'CLEARED';
+            const inFinalZatca = inQp.zatcaStatus === 'REPORTED' || inQp.zatcaStatus === 'CLEARED';
+
+            if (exIssued) {
+              // Never overwrite issued Quick Pay financial figures, invoice number, or delete an issued record.
+              // Only merge monotonic state progressions (e.g. status -> credited, or ZATCA -> REPORTED/CLEARED).
+              if (new Date(record.updatedAt) > new Date(existing.updatedAt) || (!exFinalZatca && inFinalZatca)) {
+                toPut.push({
+                  ...exQp,
+                  status: inQp.status === 'credited' ? 'credited' : exQp.status,
+                  zatcaStatus: exFinalZatca ? exQp.zatcaStatus : inQp.zatcaStatus,
+                  zatcaXml: exFinalZatca ? exQp.zatcaXml : (inQp.zatcaXml || exQp.zatcaXml),
+                  zatcaHash: exFinalZatca ? exQp.zatcaHash : (inQp.zatcaHash || exQp.zatcaHash),
+                  zatcaIcv: exQp.zatcaIcv ?? inQp.zatcaIcv,
+                  zatcaPih: exQp.zatcaPih ?? inQp.zatcaPih,
+                  zatcaQrBase64: exFinalZatca ? exQp.zatcaQrBase64 : (inQp.zatcaQrBase64 || exQp.zatcaQrBase64),
+                  zatcaWarnings: inQp.zatcaWarnings ?? exQp.zatcaWarnings,
+                  zatcaError: exFinalZatca ? undefined : inQp.zatcaError,
+                  submissionHistory: Array.isArray(inQp.submissionHistory) && inQp.submissionHistory.length >= (exQp.submissionHistory?.length || 0)
+                    ? inQp.submissionHistory
+                    : exQp.submissionHistory,
+                  updatedAt: new Date(Math.max(new Date(record.updatedAt).getTime(), new Date(existing.updatedAt).getTime())),
+                });
+              }
+              continue;
+            }
+          }
+
           if (!existing || new Date(record.updatedAt) > new Date(existing.updatedAt)) {
             toPut.push(record);
 
@@ -991,11 +1024,11 @@ export class SyncEngine {
         if (toPut.length > 0) {
           await table.bulkPut(toPut);
 
-          if (!window.electron && (tableName === 'items' || tableName === 'categories')) {
+          if (typeof window !== 'undefined' && !window.electron && (tableName === 'items' || tableName === 'categories')) {
             menuUpdated = true;
           }
 
-          if (window.electron && tableName === 'heldBills') {
+          if (typeof window !== 'undefined' && window.electron && tableName === 'heldBills') {
             for (const rec of toPut) {
               const bill = rec as any as HeldBill;
               if (bill.orderSource !== 'device') continue;
@@ -1029,7 +1062,7 @@ export class SyncEngine {
     }
 
     // PC master: create the invoice + token for waiter device orders and print the kitchen ticket.
-    if (window.electron && deviceOrdersToProcess.length > 0) {
+    if (typeof window !== 'undefined' && window.electron && deviceOrdersToProcess.length > 0) {
       setTimeout(async () => {
         try {
           const { generateKitchenTicketPDF } = await import('./invoiceGenerator');
@@ -1047,7 +1080,7 @@ export class SyncEngine {
     }
 
     // PC master: number and print invoices that a phone/tablet saved and sent.
-    if (window.electron && deviceInvoicesToProcess.length > 0) {
+    if (typeof window !== 'undefined' && window.electron && deviceInvoicesToProcess.length > 0) {
       SyncEngine.queueDeviceInvoices(deviceInvoicesToProcess);
     }
   }

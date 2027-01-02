@@ -35,13 +35,15 @@ const SupplierDetails = () => {
 
  const supplier = useLiveQuery(() => db.suppliers.get(supplierId), [supplierId]);
 
- const purchases = useLiveQuery(() =>
- db.purchases.where('supplierId').equals(supplierId).reverse().sortBy('date'),
- [supplierId]);
+ const purchases = useLiveQuery(async () => {
+ const list = await db.purchases.where('supplierId').equals(supplierId).filter((p: any) => !p.deletedAt).toArray();
+ return list.sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime());
+ }, [supplierId]);
 
- const payments = useLiveQuery(() =>
- db.purchasePayments.where('supplierId').equals(supplierId).reverse().sortBy('date'),
- [supplierId]);
+ const payments = useLiveQuery(async () => {
+ const list = await db.purchasePayments.where('supplierId').equals(supplierId).filter((p: any) => !p.deletedAt).toArray();
+ return list.sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime());
+ }, [supplierId]);
 
  const history = React.useMemo(() => {
  return [...(purchases || []), ...(payments || [])];
@@ -82,7 +84,7 @@ const SupplierDetails = () => {
  }, [history, searchQuery, sortBy]);
 
  const outstandingBills = React.useMemo(() => {
- return purchases?.filter((p: any) => !p.type || p.type === 'bill').filter((p: any) => {
+ return purchases?.filter((p: any) => !p.deletedAt && p.status !== 'cancelled' && (!p.type || p.type === 'bill')).filter((p: any) => {
  const paid = p.paidAmount || 0;
  return (p.totalAmount - paid) > 0.01;
  }) || [];

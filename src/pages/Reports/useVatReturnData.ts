@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react';
 import { db } from '../../services/db';
 import { useAuth } from '../../contexts/AuthContext';
 import { startOfDay, endOfDay, startOfWeek, endOfWeek, startOfMonth, endOfMonth, startOfYear, endOfYear } from 'date-fns';
+import { quickPayService, type QuickPayStatutoryTaxSummary } from '../../services/quickPayService';
+import { roundMoney } from '../../services/reports/businessOverviewService';
 
 export type VatPeriod = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom';
 
@@ -14,8 +16,11 @@ export interface VatReturnData {
  sales: {
  standard: VatSectionResult;
  zero: VatSectionResult;
+ exempt?: VatSectionResult;
+ outOfScope?: VatSectionResult;
  returnStandard: VatSectionResult;
  returnZero: VatSectionResult;
+ returnExempt?: VatSectionResult;
  };
  purchases: {
  standard: VatSectionResult;
@@ -30,12 +35,71 @@ export interface VatReturnData {
  };
 }
 
+/**
+ * Merges statutory Quick Pay taxable/zero/exempt/credit-note figures into the VAT Return
+ * without ever treating out-of-scope or exempt supplies as taxable sales.
+ */
+export const mergeQuickPayIntoVatReturn = (
+  base: VatReturnData,
+  qp?: QuickPayStatutoryTaxSummary | null
+): VatReturnData => {
+  if (!qp || qp.count === 0) return base;
+
+  const sales = {
+    standard: {
+      amount: roundMoney(base.sales.standard.amount + qp.standard.amount),
+      vat: roundMoney(base.sales.standard.vat + qp.standard.vat),
+    },
+    zero: {
+      amount: roundMoney(base.sales.zero.amount + qp.zero.amount),
+      vat: 0,
+    },
+    exempt: {
+      amount: roundMoney((base.sales.exempt?.amount || 0) + qp.exempt.amount),
+      vat: 0,
+    },
+    outOfScope: {
+      amount: roundMoney((base.sales.outOfScope?.amount || 0) + qp.outOfScope.amount),
+      vat: 0,
+    },
+    returnStandard: {
+      amount: roundMoney(base.sales.returnStandard.amount + qp.returnStandard.amount),
+      vat: roundMoney(base.sales.returnStandard.vat + qp.returnStandard.vat),
+    },
+    returnZero: {
+      amount: roundMoney(base.sales.returnZero.amount + qp.returnZero.amount),
+      vat: 0,
+    },
+    returnExempt: {
+      amount: roundMoney((base.sales.returnExempt?.amount || 0) + qp.returnExempt.amount),
+      vat: 0,
+    },
+  };
+
+  // Net taxable + zero-rated sales (Exempt & Out-of-Scope are tracked separately with 0 VAT)
+  const netSales = {
+    amount: roundMoney((sales.standard.amount + sales.zero.amount) - (sales.returnStandard.amount + sales.returnZero.amount)),
+    vat: roundMoney(sales.standard.vat - sales.returnStandard.vat),
+  };
+
+  return {
+    sales,
+    purchases: base.purchases,
+    net: {
+      sales: netSales,
+      purchases: base.net.purchases,
+      vatPayable: roundMoney(netSales.vat - base.net.purchases.vat),
+    },
+  };
+};
+
 export const useVatReturnData = (period: VatPeriod, customStartStr?: string, customEndStr?: string) => {
  const { activeBranchId, activeBranch } = useAuth();
  const [data, setData] = useState<VatReturnData | null>(null);
  const [loading, setLoading] = useState(true);
 
  useEffect(() => {
+ let cancelled = false;
  const fetchData = async () => {
  setLoading(true);
  try {
@@ -93,14 +157,15 @@ export const useVatReturnData = (period: VatPeriod, customStartStr?: string, cus
  // RULE: Use the invoice grandTotal as the"amount", not per-item net
  const invoices = await db.invoices
  .where('createdAt').between(start, end, true, true)
- .and((inv: any) => (activeBranch?.isMaster || inv.branchId === activeBranchId) && inv.status !== 'cancelled' && inv.status !== 'draft' && !inv.deletedAt)
+ .and((inv: any) => (activeBranch?.isMaster || inv.branchId === activeBranchId) && inv.status !== 'cancelled' && inv.status !== 'draft' && inv.type !== 'order' && !inv.deletedAt)
  .toArray();
+ if (cancelled) return;
 
  for (const inv of invoices) {
  const isReturn = inv.type === 'return';
 
  // Check if this invoice has ANY taxed items
- const hasTaxedItems = inv.items.some((item: any) => {
+ const hasTaxedItems = (inv.items || []).some((item: any) => {
  const rate = item.taxRate !== undefined ? item.taxRate : (inv.taxRate || 0);
  return rate > 0;
  });
@@ -145,7 +210,7 @@ export const useVatReturnData = (period: VatPeriod, customStartStr?: string, cus
 
  // Check if purchase has inclusive-tax items 
  // (only inclusive items qualify for input VAT)
- const hasInclusiveItems = pur.items.some((item: any) => {
+ const hasInclusiveItems = (pur.items || []).some((item: any) => {
  const type = item.taxType || 'exclusive';
  const rate = item.taxRate !== undefined ? item.taxRate : 0;
  return type === 'inclusive' && rate > 0;
@@ -190,26 +255,41 @@ export const useVatReturnData = (period: VatPeriod, customStartStr?: string, cus
  vat: (purchases.standard.vat + purchases.zero.vat) - (purchases.returnStandard.vat + purchases.returnZero.vat)
  };
 
- const vatPayable = netSales.vat - netPurchases.vat;
+ const vatPayable = roundMoney(netSales.vat - netPurchases.vat);
 
- setData({
- sales,
- purchases,
- net: {
- sales: netSales,
- purchases: netPurchases,
- vatPayable
- }
- });
+ // 4. Merge statutory Quick Pay VAT figures (taxable S, zero Z, exempt E, out-of-scope O, and 381 credit notes)
+ const qpSummary = await quickPayService.getStatutoryTaxSummary(
+   start,
+   end,
+   activeBranchId,
+   !!activeBranch?.isMaster
+ );
+
+ if (cancelled) return;
+ setData(
+   mergeQuickPayIntoVatReturn(
+     {
+       sales,
+       purchases,
+       net: {
+         sales: netSales,
+         purchases: netPurchases,
+         vatPayable,
+       },
+     },
+     qpSummary
+   )
+ );
 
  } catch (error) {
  console.error("Error calculating VAT return:", error);
  } finally {
- setLoading(false);
+ if (!cancelled) setLoading(false);
  }
  };
 
  fetchData();
+ return () => { cancelled = true; };
  }, [period, customStartStr, customEndStr, activeBranchId, activeBranch?.isMaster]);
 
  return { data, loading };

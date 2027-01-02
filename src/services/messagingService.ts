@@ -1,6 +1,7 @@
 import { db, getCurrentBranchId, type Invoice, type Customer } from './db';
 import { startOfDay, endOfDay } from 'date-fns';
 import { Share } from '@capacitor/share';
+import { classifyExpenseCategory, roundMoney } from './reports/businessOverviewService';
 
 export interface WhatsAppConfig {
   enabled: boolean;
@@ -78,38 +79,46 @@ export const messagingService = {
   /**
    * Compiles the comprehensive daily executive summary for any given date.
    */
-  async getDailySummary(targetDate: Date = new Date(), branchId?: string): Promise<DailyExecutiveSummary> {
+  async getDailySummary(targetDate: Date = new Date(), branchId?: string, isMaster = false): Promise<DailyExecutiveSummary> {
     const activeBranch = branchId || getCurrentBranchId();
     const dayStart = startOfDay(targetDate);
     const dayEnd = endOfDay(targetDate);
 
-    // Invoices
-    const invoices = await db.invoices
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(i => !i.deletedAt && i.createdAt >= dayStart && i.createdAt <= dayEnd)
-      .toArray();
+    const invSource = isMaster ? db.invoices : db.invoices.where('branchId').equals(activeBranch);
+    const expSource = isMaster ? db.expenses : db.expenses.where('branchId').equals(activeBranch);
+    const shiftSource = isMaster ? db.shifts : db.shifts.where('branchId').equals(activeBranch);
+    const cashSource = isMaster ? db.cashEntries : db.cashEntries.where('branchId').equals(activeBranch);
 
-    // Expenses
-    const expenses = await db.expenses
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(e => !e.deletedAt && e.date >= dayStart && e.date <= dayEnd)
-      .toArray();
-
-    // Shifts
-    const shifts = await db.shifts
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(s => !s.deletedAt && s.openTime >= dayStart && s.openTime <= dayEnd)
-      .toArray();
-
-    // Cash entries
-    const cashEntries = await db.cashEntries
-      .where('branchId')
-      .equals(activeBranch)
-      .filter(c => !c.deletedAt && c.date >= dayStart && c.date <= dayEnd)
-      .toArray();
+    const [invoices, expenses, shifts, cashEntries] = await Promise.all([
+      invSource
+        .filter(i => {
+          if (i.deletedAt || i.status === 'cancelled' || i.status === 'draft' || i.type === 'order') return false;
+          const d = new Date(i.createdAt);
+          return d >= dayStart && d <= dayEnd;
+        })
+        .toArray(),
+      expSource
+        .filter(e => {
+          if (e.deletedAt) return false;
+          const d = new Date(e.date);
+          return d >= dayStart && d <= dayEnd;
+        })
+        .toArray(),
+      shiftSource
+        .filter(s => {
+          if (s.deletedAt) return false;
+          const d = new Date(s.openTime);
+          return d >= dayStart && d <= dayEnd;
+        })
+        .toArray(),
+      cashSource
+        .filter(c => {
+          if (c.deletedAt) return false;
+          const d = new Date(c.date);
+          return d >= dayStart && d <= dayEnd;
+        })
+        .toArray(),
+    ]);
 
     let grossSales = 0;
     let totalReturns = 0;
@@ -117,15 +126,16 @@ export const messagingService = {
     let taxAmount = 0;
     let cogs = 0;
     let returnInvoices = 0;
+    let splitCashNet = 0;
 
     const paymentMap: Record<string, { mode: string; amount: number; count: number }> = {};
     const itemSalesMap: Record<string, { name: string; quantity: number; total: number }> = {};
 
     invoices.forEach(inv => {
       const isReturn = inv.type === 'return';
-      const grandTotal = inv.grandTotal || 0;
-      const vat = inv.taxAmount || 0;
-      const disc = inv.discountAmount || 0;
+      const grandTotal = roundMoney(inv.grandTotal || 0);
+      const vat = roundMoney(inv.taxAmount || 0);
+      const disc = roundMoney(inv.discountAmount || 0);
 
       if (isReturn) {
         returnInvoices += 1;
@@ -140,31 +150,48 @@ export const messagingService = {
       // Payments
       const mode = (inv.paymentMode || 'cash').toLowerCase();
       if (!paymentMap[mode]) paymentMap[mode] = { mode, amount: 0, count: 0 };
-      paymentMap[mode].amount += isReturn ? -grandTotal : grandTotal;
+      paymentMap[mode].amount = roundMoney(paymentMap[mode].amount + (isReturn ? -grandTotal : grandTotal));
       paymentMap[mode].count += 1;
+      if (mode === 'split') {
+        const splitCash = roundMoney(inv.splitCashAmount || 0);
+        splitCashNet += isReturn ? -splitCash : splitCash;
+      }
 
-      // Items & COGS
+      // Items & Historical COGS
       if (Array.isArray(inv.items)) {
         inv.items.forEach(item => {
           const qty = isReturn ? -item.quantity : item.quantity;
-          const cost = (item.purchasePrice || 0) * qty;
-          cogs += cost;
+          if (item.purchasePrice !== undefined && item.purchasePrice !== null) {
+            cogs += roundMoney(Number(item.purchasePrice) * qty);
+          }
 
           const key = item.itemId || item.name;
           if (!itemSalesMap[key]) {
             itemSalesMap[key] = { name: item.name, quantity: 0, total: 0 };
           }
           itemSalesMap[key].quantity += qty;
-          itemSalesMap[key].total += isReturn ? -(item.total || 0) : (item.total || 0);
+          itemSalesMap[key].total = roundMoney(itemSalesMap[key].total + (isReturn ? -(item.total || 0) : (item.total || 0)));
         });
       }
     });
 
-    const netSales = grossSales - totalReturns;
+    grossSales = roundMoney(grossSales);
+    totalReturns = roundMoney(totalReturns);
+    totalDiscounts = roundMoney(totalDiscounts);
+    taxAmount = roundMoney(taxAmount);
+    cogs = roundMoney(cogs);
+
+    const netSales = roundMoney(grossSales - totalReturns);
+    const netSalesExclVat = roundMoney(netSales - taxAmount);
     const saleInvoicesCount = invoices.length - returnInvoices;
-    const averageTicket = saleInvoicesCount > 0 ? netSales / saleInvoicesCount : 0;
-    const expensesTotal = expenses.reduce((s, e) => s + (e.amount || 0), 0);
-    const netEstimatedProfit = netSales - cogs - expensesTotal;
+    const averageTicket = saleInvoicesCount > 0 ? roundMoney(netSales / saleInvoicesCount) : 0;
+    const expensesTotal = roundMoney(
+      expenses
+        .filter(e => classifyExpenseCategory(e.category).classification === 'operating')
+        .reduce((s, e) => s + (e.amount || 0), 0)
+    );
+    // VAT is NEVER treated as profit
+    const netEstimatedProfit = roundMoney(netSalesExclVat - cogs - expensesTotal);
 
     // Cash Drawer Reconciliation
     let openingFloat = 0;
@@ -174,11 +201,11 @@ export const messagingService = {
       actualCash += (s.actualCash ?? s.expectedCash ?? 0);
     });
 
-    const cashSales = paymentMap['cash']?.amount || 0;
-    const cashIn = cashEntries.filter(c => c.type === 'in').reduce((s, c) => s + c.amount, 0);
-    const cashOut = cashEntries.filter(c => c.type === 'out').reduce((s, c) => s + c.amount, 0);
-    const expectedCash = openingFloat + cashSales + cashIn - cashOut;
-    const variance = actualCash - expectedCash;
+    const cashSales = roundMoney((paymentMap['cash']?.amount || 0) + splitCashNet);
+    const cashIn = roundMoney(cashEntries.filter(c => c.type === 'in').reduce((s, c) => s + c.amount, 0));
+    const cashOut = roundMoney(cashEntries.filter(c => c.type === 'out').reduce((s, c) => s + c.amount, 0));
+    const expectedCash = roundMoney(openingFloat + cashSales + cashIn - cashOut);
+    const variance = roundMoney(actualCash - expectedCash);
 
     const topSellingItems = Object.values(itemSalesMap)
       .filter(i => i.quantity > 0)

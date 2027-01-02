@@ -2,9 +2,12 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../../services/db';
 import { resetDeviceData } from '../../../services/deviceReset';
-import { WifiOff, Server, Lock, Trash2, RefreshCw, CheckCircle2, Loader2, ChevronDown, ChevronUp, Clock, Copy, KeyRound, AlertTriangle, Users, Smartphone, Activity, BarChart3, Wifi } from 'lucide-react';
+import { WifiOff, Server, Lock, Trash2, RefreshCw, CheckCircle2, Loader2, ChevronDown, ChevronUp, Clock, Copy, KeyRound, AlertTriangle, Users, Smartphone, Activity, BarChart3, Wifi, QrCode, ScanLine } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import QRCode from 'qrcode';
+import { BarcodeScanner, BarcodeFormat } from '@capacitor-mlkit/barcode-scanning';
 import { SyncEngine } from '../../../services/syncEngine';
+import { buildSyncQrPayload, normalizeSyncHostUrl, parseSyncQrPayload } from '../../../utils/syncQr';
 import { useSettings } from '../../../contexts/SettingsContext';
 import { Capacitor } from '@capacitor/core';
 import type { SyncDeviceInfo, SyncDeviceActivity } from '../../../types/electron';
@@ -38,6 +41,8 @@ export default function NetworkSyncTab() {
 
   // Master (PC) state
   const [hostPin, setHostPin] = useState('');
+  const [hostLanIp, setHostLanIp] = useState('');
+  const [qrDataUrl, setQrDataUrl] = useState('');
   const [copied, setCopied] = useState(false);
   const [authError, setAuthError] = useState(SyncEngine.getAuthError());
   const [devices, setDevices] = useState<SyncDeviceInfo[]>([]);
@@ -46,6 +51,7 @@ export default function NetworkSyncTab() {
   // Client (Mobile) state
   const [connectionStatus, setConnectionStatus] = useState(SyncEngine.getConnectionStatus());
   const [isRetrying, setIsRetrying] = useState(false);
+  const [isScanningQr, setIsScanningQr] = useState(false);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [manualUrl, setManualUrl] = useState(hostInfo.url);
@@ -131,6 +137,7 @@ export default function NetworkSyncTab() {
   useEffect(() => {
     if (isMaster) {
       window.electron?.sync.getPin().then((pin: string) => setHostPin(pin));
+      window.electron?.sync.getLanIp?.().then((ip: string) => setHostLanIp(ip || ''));
       loadDevices();
       const timer = setInterval(loadDevices, 3000);
       return () => clearInterval(timer);
@@ -143,6 +150,34 @@ export default function NetworkSyncTab() {
     }, 3000);
     return () => { unsub(); unsubAuth(); clearInterval(syncTimer); };
   }, [isMaster, loadDevices]);
+
+  // Generate scannable QR code on PC whenever LAN IP or Pairing PIN updates
+  useEffect(() => {
+    if (!isMaster || !hostPin || !hostLanIp) {
+      setQrDataUrl('');
+      return;
+    }
+    const payload = buildSyncQrPayload(hostLanIp, hostPin, 4500);
+    if (!payload) {
+      setQrDataUrl('');
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(payload, {
+      width: 220,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then(url => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(err => {
+        console.warn('[NetworkSync] Failed to generate pairing QR code', err);
+        if (!cancelled) setQrDataUrl('');
+      });
+    return () => { cancelled = true; };
+  }, [isMaster, hostLanIp, hostPin]);
 
   const handleRetryConnect = useCallback(async () => {
     setIsRetrying(true);
@@ -192,15 +227,13 @@ export default function NetworkSyncTab() {
     }
   };
 
-  const handleManualConnect = () => {
-    const trimmedPin = manualPin.trim();
-    let normalizedUrl = manualUrl.trim().replace(/\/+$/, '');
-    if (normalizedUrl && !/^https?:\/\//i.test(normalizedUrl)) {
-      normalizedUrl = `http://${normalizedUrl}`;
-    }
+  const connectWithCredentials = (rawUrl: string, rawPin: string) => {
+    const trimmedPin = rawPin.trim();
+    const normalizedUrl = normalizeSyncHostUrl(rawUrl, 4500);
     if (!normalizedUrl || !trimmedPin || isManualConnecting) return;
     setManualUrl(normalizedUrl);
     setManualPin(trimmedPin);
+    setManualError(null);
     pendingManualRef.current = true;
     setIsManualConnecting(true);
     setManualAttempt(a => a + 1);
@@ -217,6 +250,59 @@ export default function NetworkSyncTab() {
     SyncEngine.setHostUrl(normalizedUrl, trimmedPin);
     SyncEngine.stopClientSync();
     SyncEngine.startClientSync(5000);
+  };
+
+  const handleManualConnect = () => {
+    connectWithCredentials(manualUrl, manualPin);
+  };
+
+  const handleScanPairingQr = async () => {
+    if (isScanningQr || isManualConnecting) return;
+    if (!Capacitor.isNativePlatform()) {
+      setManualError({
+        title: t('sync.qr_mobile_only_title', { defaultValue: 'Mobile Scanner Only' }),
+        message: t('sync.qr_mobile_only_msg', { defaultValue: 'QR scanning is available in the Android / iOS app. Use Advanced / Manual Setup in a browser.' }),
+      });
+      return;
+    }
+
+    setIsScanningQr(true);
+    try {
+      if (Capacitor.getPlatform() === 'android') {
+        const mod = await BarcodeScanner.isGoogleBarcodeScannerModuleAvailable();
+        if (!mod.available) {
+          await BarcodeScanner.installGoogleBarcodeScannerModule();
+        }
+      }
+
+      const result = await BarcodeScanner.scan({
+        formats: [BarcodeFormat.QrCode],
+      });
+
+      const rawValue = result.barcodes?.[0]?.rawValue || '';
+      if (!rawValue) return;
+
+      const parsed = parseSyncQrPayload(rawValue);
+      if (!parsed) {
+        setManualError({
+          title: t('sync.qr_invalid_title', { defaultValue: 'Invalid Pairing QR Code' }),
+          message: t('sync.qr_invalid_msg', { defaultValue: 'Please scan the pairing QR code shown on your PC under Settings → Local Sync & Network.' }),
+        });
+        return;
+      }
+
+      connectWithCredentials(parsed.url, parsed.pin);
+    } catch (e: any) {
+      const msg = String(e?.message || e || '');
+      if (/cancel/i.test(msg)) return;
+      console.warn('[NetworkSync] QR scan failed', e);
+      setManualError({
+        title: t('sync.qr_failed_title', { defaultValue: 'QR Scan Failed' }),
+        message: msg || t('sync.qr_failed_msg', { defaultValue: 'Could not open the camera scanner. Check camera permission or use Advanced / Manual Setup.' }),
+      });
+    } finally {
+      setIsScanningQr(false);
+    }
   };
 
   const handleDeviceNameChange = (value: string) => {
@@ -266,30 +352,61 @@ export default function NetworkSyncTab() {
             </p>
           </div>
 
-          <div className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-5 rounded-xl">
-            <p className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-2 flex items-center justify-center gap-1.5">
-              <KeyRound size={14} /> {t('sync.pairingToken')}
-            </p>
-            <p className="font-mono font-bold text-blue-600 dark:text-blue-400 text-2xl md:text-3xl tracking-[0.2em] break-all select-all">
-              {hostPin || '----'}
-            </p>
-            <p className="text-xs text-slate-400 mt-2">{t('sync.pairingTokenHint')}</p>
-            <div className="flex justify-center gap-2 mt-4">
-              <button
-                type="button"
-                onClick={handleCopyToken}
-                disabled={!hostPin}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-50"
-              >
-                <Copy size={14} /> {copied ? t('sync.copied') : t('sync.copy')}
-              </button>
-              <button
-                type="button"
-                onClick={handleRegenerateToken}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-red-50 dark:bg-red-950/30 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-900"
-              >
-                <RefreshCw size={14} /> {t('sync.regenerate')}
-              </button>
+          <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
+            {/* Scannable Pairing QR Code */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-5 rounded-xl flex flex-col items-center justify-center gap-3">
+              <p className="text-xs font-bold text-slate-500 uppercase tracking-widest flex items-center gap-1.5">
+                <QrCode size={14} /> {t('sync.scan_qr_title', { defaultValue: 'Scan QR to Connect' })}
+              </p>
+              {qrDataUrl ? (
+                <div className="p-2.5 bg-white rounded-xl border border-slate-200 shadow-sm">
+                  <img
+                    src={qrDataUrl}
+                    alt="PC Pairing QR Code"
+                    className="w-44 h-44 object-contain"
+                  />
+                </div>
+              ) : (
+                <div className="w-44 h-44 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-xs text-slate-400">
+                  {t('sync.generating_qr', { defaultValue: 'Generating QR...' })}
+                </div>
+              )}
+              {hostLanIp && (
+                <p className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-300">
+                  http://{hostLanIp}:4500
+                </p>
+              )}
+              <p className="text-xs text-slate-400">
+                {t('sync.scan_qr_hint', { defaultValue: 'Open the mobile app → Settings → Local Sync & Network → Scan PC QR Code.' })}
+              </p>
+            </div>
+
+            {/* Pairing PIN fallback */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-5 rounded-xl flex flex-col items-center justify-center">
+              <p className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-2 flex items-center justify-center gap-1.5">
+                <KeyRound size={14} /> {t('sync.pairingToken')}
+              </p>
+              <p className="font-mono font-bold text-blue-600 dark:text-blue-400 text-2xl md:text-3xl tracking-[0.2em] break-all select-all">
+                {hostPin || '----'}
+              </p>
+              <p className="text-xs text-slate-400 mt-2">{t('sync.pairingTokenHint')}</p>
+              <div className="flex justify-center gap-2 mt-4">
+                <button
+                  type="button"
+                  onClick={handleCopyToken}
+                  disabled={!hostPin}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-50"
+                >
+                  <Copy size={14} /> {copied ? t('sync.copied') : t('sync.copy')}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRegenerateToken}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-red-50 dark:bg-red-950/30 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-900"
+                >
+                  <RefreshCw size={14} /> {t('sync.regenerate')}
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -643,6 +760,28 @@ export default function NetworkSyncTab() {
         />
         <p className="text-xs text-slate-400">{t('sync.device_name_hint', { defaultValue: 'This name shows on the PC in Connected Devices.' })}</p>
       </div>
+
+      {/* Primary One-Tap QR Pairing Button (Mobile/Tablet) */}
+      <button
+        type="button"
+        onClick={handleScanPairingQr}
+        disabled={isScanningQr || isManualConnecting}
+        className="w-full flex items-center justify-center gap-2.5 bg-blue-600 hover:bg-blue-700 text-white px-5 py-3.5 rounded-2xl font-bold text-sm shadow-sm transition-all disabled:opacity-60 active:scale-[0.98]"
+      >
+        {isScanningQr || isManualConnecting ? (
+          <>
+            <Loader2 size={18} className="animate-spin" />
+            {isScanningQr
+              ? t('sync.opening_scanner', { defaultValue: 'Opening QR Scanner...' })
+              : t('sync.connecting', { defaultValue: 'Connecting...' })}
+          </>
+        ) : (
+          <>
+            <ScanLine size={18} />
+            {t('sync.scan_pc_qr', { defaultValue: 'Scan PC QR Code to Connect' })}
+          </>
+        )}
+      </button>
 
       {/* Action Buttons */}
       <div className="flex gap-3">
